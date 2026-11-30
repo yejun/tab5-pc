@@ -110,6 +110,8 @@ PC running, then into the new machine.
   Installing Linux again with the same name updates it: its kernel and loader are replaced, its disk (`root.img`,
   your files) is kept. (Its start is the picture at the top of this page.)
 
+  ![btop in Sprig Linux, showing the PC's CPU, memory, disks and processes](docs/images/linux-btop.png)
+
 - **ISO**: a PC that starts from an installer CD. Copy the CD's `.iso` to the root of the card first (the web page's
   SD card tab), then choose it in the dialog (the machine's name is suggested from it). The new machine gets an empty
   hard disk (`C.IMG`, 512 MB, partitioned and formatted) and the CD in its drive; it starts from the CD while C: has
