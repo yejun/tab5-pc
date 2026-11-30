@@ -8,8 +8,8 @@
 #include "esp_heap_caps.h"
 #include "pc.h"
 
-extern const uint8_t bios_rom[], vgabios_rom[];
-extern const size_t bios_rom_len, vgabios_rom_len;
+extern const uint8_t bios_rom[], vgabios_rom[], vgabios_cirrus_rom[];
+extern const size_t bios_rom_len, vgabios_rom_len, vgabios_cirrus_rom_len;
 
 uint32_t get_uticks() { return (uint32_t)esp_timer_get_time(); }
 
@@ -80,6 +80,7 @@ int load_rom(void* phys_mem, const char* file, uword addr, int backward) {
   base = base ? base + 1 : file;
   if (base && strcmp(base, "bios.bin") == 0) rom = bios_rom, len = bios_rom_len;
   else if (base && strcmp(base, "vgabios.bin") == 0) rom = vgabios_rom, len = vgabios_rom_len;
+  else if (base && strcmp(base, "vgabios-cirrus.bin") == 0) rom = vgabios_cirrus_rom, len = vgabios_cirrus_rom_len;
   if (!rom) {
     fprintf(stderr, "rom %s: not found\n", file ? file : "(none)");
     return 0;

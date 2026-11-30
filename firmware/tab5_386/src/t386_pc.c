@@ -66,7 +66,14 @@ T386_VGA_WRITE(vga_mem_write16, 2)
 T386_VGA_WRITE(vga_mem_write32, 4)
 // ... and its registers' writes keep the translator's write mode (t386_vga_fw.h) up to date.
 #include "t386_vga_fw.h"
+#define T386_CIRRUS_PC_BEFORE
+#include "t386_cirrus_pc.h"   // (ini vga = cirrus: the Cirrus card's ports, PCI device and memory)
+#undef T386_CIRRUS_PC_BEFORE
 static inline void t386_vga_ioport_write(VGAState* s, uint32_t addr, uint32_t val) {
+    if (t386_cl) {
+        t386_cirrus_ioport_write(addr, val);
+        return;
+    }
     vga_ioport_write(s, addr, val);
     t386_vga_fw_update();
 }
@@ -80,7 +87,7 @@ static inline void t386_vbe_write(VGAState* s, uint32_t offset, uint32_t val) {
 int t386_vga_step(VGAState* s);   // (t386_vga_ext.h)
 static inline uint32_t t386_vga_ioport_read(VGAState* s, uint32_t addr) {
     if (addr == 0x3da || addr == 0x3ba) t386_vga_step(s);
-    return vga_ioport_read(s, addr);
+    return t386_cl ? t386_cirrus_ioport_read(addr) : vga_ioport_read(s, addr);
 }
 #define vga_ioport_write t386_vga_ioport_write
 #define vga_ioport_read t386_vga_ioport_read
@@ -113,7 +120,11 @@ int t386_ne2000_irq = 9;
 // ... and the linear frame buffer's place, as pc.c's BAR callback maps it (t386_vga_fw.h)
 static void t386_set_pci_vga_bar(void* opaque, int bar_num, uint32_t addr, bool enabled);
 void t386_tlb_forget(void);   // (t386_fast.h)
-#define vga_pci_init(s, bus, opaque, f) vga_pci_init(s, bus, opaque, t386_set_pci_vga_bar)
+static PCIDevice* t386_vga_pci_init(VGAState* s, PCIBus* bus, void* opaque) {
+    PCIDevice* d = t386_cirrus_pci_init(s, bus);
+    return d ? d : vga_pci_init(s, bus, opaque, t386_set_pci_vga_bar);
+}
+#define vga_pci_init(s, bus, opaque, f) t386_vga_pci_init(s, bus, opaque)
 
 #define fprintf t386_fprintf
 #pragma GCC optimize("O3")
@@ -124,6 +135,10 @@ static u16 t386_io_read16(void* opaque, int port) {
     if (port == 0x40) {
         const u16 low = pc_io_read(opaque, 0x40);
         return low | (pc_io_read(opaque, 0x41) << 8);
+    }
+    if (t386_cl && port >= 0x3b0 && port < 0x3df) {   // (the Cirrus card's registers as words: a driver for it)
+        const u16 low = pc_io_read(opaque, port);
+        return low | (pc_io_read(opaque, port + 1) << 8);
     }
     return pc_io_read16(opaque, port);
 }
@@ -164,6 +179,7 @@ static void t386_set_pci_vga_bar(void* opaque, int bar_num, uint32_t addr, bool 
     t386_tlb_forget();   // (the fast path's TLB may map the old place)
 }
 #include "t386_accel.h"   // (the 2D engine for Linux's graphics console)
+#include "t386_cirrus_pc.h"
 void t386_lfb_hooks(void) {
     t386_cb->io_read16 = t386_io_read16;
     t386_cb->iomem_write8 = t386_iomem_write8;
@@ -173,4 +189,5 @@ void t386_lfb_hooks(void) {
     t386_cb->iomem_read16 = t386_iomem_read16;
     t386_cb->iomem_read32 = t386_iomem_read32;
     t386_accel_hooks(t386_cb);   // (and the 2D engine's port)
+    t386_cirrus_hooks(t386_cb);   // (and the Cirrus card's BARs, in front)
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Fetch tiny386 at the pinned commit (vendor/tiny386.commit) into vendor/tiny386, the VGA BIOS from its release into
-# vendor/vgabios.bin, and build vendor/bios.bin from the pinned SeaBIOS source with tiny386's seabios/patch as
-# vendor/patches changes it (tools/build_seabios.sh: needs a gcc that builds 32-bit x86 code); both built into the
-# firmware by tools/gen_bios.sh and checked against vendor/bios.lock (tools/check_bios.py). BIOS_FROM_SOURCE=1 builds
-# the VGA BIOS from source too.
+# vendor/vgabios.bin, and build vendor/bios.bin and the Cirrus card's VGA BIOS vendor/vgabios-cirrus.bin from the
+# pinned SeaBIOS source with tiny386's seabios/patch as vendor/patches changes it (tools/build_seabios.sh: needs a gcc
+# that builds 32-bit x86 code); all built into the firmware by tools/gen_bios.sh and checked against vendor/bios.lock
+# (tools/check_bios.py). BIOS_FROM_SOURCE=1 builds the VGA BIOS from source too.
 # Also ESP-Hosted's SDIO driver (vendor/esp-hosted.commit) into vendor/esp-hosted, see below.
 set -euo pipefail
 cd "$(dirname "$0")/../vendor"
@@ -32,8 +32,10 @@ else
   # (the release's bios.bin has tiny386's seabios/patch as it was: patch 0027 changes it, so it is built here)
   # (built again when it is neither the pinned image nor built here from the source as it is now: a checkout from
   # before patch 0027 kept the release's, of the same SeaBIOS version)
-  python3 ../tools/check_bios.py --built bios.bin --only bios.bin . >/dev/null 2>&1 || BIOS_ONLY=1 ../tools/build_seabios.sh
-  python3 ../tools/check_bios.py --built bios.bin .
+  { python3 ../tools/check_bios.py --built bios.bin --only bios.bin . &&
+    python3 ../tools/check_bios.py --built vgabios-cirrus.bin --only vgabios-cirrus.bin .; } >/dev/null 2>&1 ||
+    BIOS_ONLY=1 ../tools/build_seabios.sh
+  python3 ../tools/check_bios.py --built bios.bin --built vgabios-cirrus.bin .
 fi
 echo "tiny386 $COMMIT ready"
 

@@ -49,6 +49,9 @@ struct T386VgaFw {
     uint32_t nsetm;       // write mode 0: the planes set/reset doesn't take, a byte of ones each
     uint32_t srv;         // set/reset's colour as the planes' bytes (write mode 0: of the planes it takes)
     const uint32_t* m16;  // write mode 2: a colour (0-15) as the planes' bytes
+    // plane1 while the kind is T386_FW_PLANE1, else NULL: the one word a translated block's own byte store tests
+    // and uses (t386_jit.h, jt_store)
+    uint8_t* in_plane1;
 };
 extern struct T386VgaFw t386_vga_fw;
 void t386_vga_fw_update(void);

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check the BIOS images in vendor/ (bios.bin, vgabios.bin) against the pinned ones in vendor/bios.lock.
+"""Check the BIOS images in vendor/ (bios.bin, vgabios.bin, vgabios-cirrus.bin) against the pinned ones in
+vendor/bios.lock.
 
 An image passes if it is the tested image byte for byte, or the same build of the same source apart from its build
 stamp: SeaBIOS writes the build's date and host into its version string (rel-...-YYYYMMDD_HHMMSS-host), and the VGA

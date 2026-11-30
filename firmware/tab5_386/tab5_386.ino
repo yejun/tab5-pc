@@ -13,8 +13,8 @@
 //
 // Serial commands: S (stats) | F (dump the emulated screen, see tools/shot.py) | P (dump the panel's frame buffer,
 //                  tools/shot.py --panel) | type <text> (\n Enter, \e Esc,
-//                  \b Backspace, \t Tab) | key <hid> [<hid>...] (tap keys by USB HID code, hex, held together;
-//                  e0/e1/e2 = Ctrl/Shift/Alt)
+//                  \b Backspace, \t Tab, \xHH the key with HID code HH, \a the next key with Alt, \w a 0.2 s pause)
+//                  | key <hid> [<hid>...] (tap keys by USB HID code, hex, held together; e0/e1/e2 = Ctrl/Shift/Alt)
 //                  | fps <n> (screen refresh rate, 0 = paused) | mem | pit [0 | drop 0|1] (timer ticks dropped) | vol <0-255> | mouse <gain> | wifi on|off | wifi <ssid> <password> | ip | net | raw 0|1 | steps <n> | vgafast 0|1 | peek <addr> [<len>] | panel
 //                  | text (the screen's text in a text mode) | stap <x> <y> <ms> (a press on the side panels)
 //                  | holiday 1|0|auto (the side panels' holiday look: on, off, by the date)
@@ -24,6 +24,8 @@
 //                  | clock tz <POSIX TZ> (the time zone for local time: screenshots' names, file dates)
 //                  | sdbench (the SD card's raw read speed; reads only) | loads (the files loaded at the PC's start and
 //                  how long they took)
+//                  | d32 [1|0] (programs with DOS/4GW started under DOS/32A, until the next start; alone: what happened
+//                  to the last one)
 #include <M5Unified.h>
 #include <SD_MMC.h>
 #include <lgfx/v1/platforms/esp32p4/Panel_DSI.hpp>
@@ -34,6 +36,8 @@
 #include <esp_timer.h>
 #include <atomic>
 extern "C" {
+extern int t386_desc_fast;
+extern uint32_t t386_halt_steps;
 extern int t386_jit_hot;
 extern uint32_t t386_disk_cmds, t386_disk_sectors, t386_disk_hits, t386_disk_retries, t386_disk_prefetched;
 extern uint64_t t386_disk_us;
@@ -81,6 +85,11 @@ extern VGAState* t386_vga;   // the fast video memory paths (src/t386_vga_ext.h)
 void t386_vga_fw_update(void);
 void t386_lfb_hooks(void);
 extern int t386_ne2000_irq;
+extern "C" int t386_cirrus_wanted;   // (t386_cirrus.h: [pc] vga = cirrus)
+extern "C" int t386_cirrus_ini(const char* section, const char* name, const char* value);
+extern "C" int t386_cirrus_report(char* buf, int size);
+int t386_d32_ini(const char* section, const char* name, const char* value);   // (t386_d32.h: a line of the ini
+extern int t386_d32_mode;                                                    // file; 0 off, 1 on)
 }
 
 static constexpr const char* FIRMWARE_VERSION = "1.8.0";
@@ -104,6 +113,9 @@ static std::atomic<bool> g_pc_off{false};
 struct Stats { uint32_t frames, skipped, bands, ppa_errors; uint64_t ppa_us, refresh_us, hash_us; };
 static Stats g_stats = {};
 static volatile uint64_t g_hpc_cyc = 0, g_hpc_ins = 0;   // core 1's cycles and instructions while the PC runs (serial S)
+// core 1's cycles in rounds of its loop where the PC wasn't halted (no HLT, no loop that only waits): the side
+// panel's CPU meter (side_ui.h), against the time gone by (32 bits: read more often than every 11 s)
+static volatile uint32_t g_busy_cyc = 0;
 
 // ---- input for the PC ---------------------------------------------------------------------------------------
 // Keys and mouse movement come from core 0 (keyboard, touch screen, serial), but the PC's keyboard controller and
@@ -488,14 +500,22 @@ static void type_poll() {
   if (g_typing.isEmpty() || now < g_type_next) return;
   uint8_t code;
   bool shift;
-  if (ascii_to_hid(g_typing[0], code, shift)) {
+  static bool alt = false;   // (\a: the next key with Alt held)
+  const uint8_t c = (uint8_t)g_typing[0];
+  int64_t step = KEY_STEP_MS;
+  if (c == 1) step = 200;   // \w: a pause
+  else if (c == 2) alt = true;
+  else if (c & 0x80 ? (code = c & 0x7f, shift = false, code < sizeof(HID_TO_LINUX)) : ascii_to_hid(c, code, shift)) {   // \xHH: HID code HH
+    if (alt) pc_key(true, LK_LALT);
     if (shift) pc_key(true, LK_LSHIFT);
     pc_key(true, HID_TO_LINUX[code]);
     pc_key(false, HID_TO_LINUX[code]);
     if (shift) pc_key(false, LK_LSHIFT);
+    if (alt) pc_key(false, LK_LALT);
+    alt = false;
   }
   g_typing.remove(0, 1);
-  g_type_next = now + KEY_STEP_MS;
+  g_type_next = now + step;
 }
 
 static String unescape(const String& s) {
@@ -503,7 +523,12 @@ static String unescape(const String& s) {
   for (size_t i = 0; i < s.length(); ++i) {
     if (s[i] != '\\' || i + 1 == s.length()) { out += s[i]; continue; }
     const char c = s[++i];
-    out += c == 'n' ? '\n' : c == 'e' ? '\x1b' : c == 'b' ? '\b' : c == 't' ? '\t' : c;
+    if (c == 'x' && i + 2 < s.length()) {   // \xHH: the key with HID code HH (below 80h), e.g. \x4e Page Down
+      out += (char)(0x80 | (strtol(s.substring(i + 1, i + 3).c_str(), nullptr, 16) & 0x7f));
+      i += 2;
+      continue;
+    }
+    out += c == 'n' ? '\n' : c == 'e' ? '\x1b' : c == 'b' ? '\b' : c == 't' ? '\t' : c == 'w' ? '\x01' : c == 'a' ? '\x02' : c;
   }
   return out;
 }
@@ -533,6 +558,11 @@ static void print_stats() {
     Serial.printf("screen copies: %.1f/s (writes to the screen's first byte in graphics modes)\n",
                   (t386_screen_copies - last_copies) / dt);
     last_copies = t386_screen_copies;
+    if (t386_cirrus_wanted) {   // (the Cirrus card: its mode, banks, BARs, blits; t386_cirrus.h)
+      char cl[400];
+      t386_cirrus_report(cl, sizeof cl);
+      Serial.println(cl);
+    }
     static uint32_t last_sc, last_scyc;
     Serial.printf("code sync: %.0f/s, %.1f%% of core 1\n", (t386_sync_calls - last_sc) / dt,
                   (t386_sync_cycles - last_scyc) / dt / 3.6e6);
@@ -742,6 +772,10 @@ static void handle_serial() {
       extern int t386_invlpg_page;
       t386_invlpg_page = constrain(line.substring(11).toInt(), 0, 1);
       Serial.printf("jit invlpg %d\n", t386_invlpg_page);
+    } else if (line.startsWith("jit keep ")) {   // TLB entries kept over flushes when the page tables still agree (1; 2: without walks where they are watched) or emptied (0) (t386_fast.h)
+      extern int t386_ftlb_keep;
+      t386_ftlb_keep = constrain(line.substring(9).toInt(), 0, 2);
+      Serial.printf("jit keep %d\n", t386_ftlb_keep);
     } else if (line.startsWith("jit reval ")) {   // jump cache entries kept over TLB flushes (1) or emptied (0) (t386_jit.h)
       extern int t386_jit_reval;
       t386_jit_reval = constrain(line.substring(10).toInt(), 0, 1);
@@ -750,14 +784,57 @@ static void handle_serial() {
       extern int t386_jit_rvc;
       t386_jit_rvc = constrain(line.substring(8).toInt(), 0, 1);
       Serial.printf("jit rvc %d\n", t386_jit_rvc);
+    } else if (line.startsWith("desc ")) {   // descriptor reads in one step (tiny386's read_desc; a switch, for measuring)
+      t386_desc_fast = line.substring(5).toInt() != 0;
+      Serial.printf("desc %d\n", t386_desc_fast);
+    } else if (line.startsWith("cirrus fastcopy ")) {   // the Cirrus blitter's plain copy a row at a time (t386_cirrus.h)
+      extern int t386_cirrus_fastcopy;
+      t386_cirrus_fastcopy = line.substring(16).toInt() != 0;
+      Serial.printf("cirrus fastcopy %d\n", t386_cirrus_fastcopy);
+    } else if (line.startsWith("jit farfast ")) {   // far CALL / RETF at the same level without tiny386's pmcall / pmret (t386_jit.h)
+      extern int t386_jit_farfast;
+      t386_jit_farfast = line.substring(12).toInt() != 0;
+      Serial.printf("jit farfast %d\n", t386_jit_farfast);
+    } else if (line.startsWith("jit ijc ")) {   // the indirect jump cache's sets: 2^n (9 .. 12; t386_jit.h)
+      extern int t386_jit_ijc_bits;
+      t386_jit_ijc_bits = line.substring(8).toInt();
+      Serial.printf("jit ijc %d\n", t386_jit_ijc_bits);
+    } else if (line.startsWith("jit segc ")) {  // protected mode: data segment loads in blocks from a small cache
+      extern int t386_jit_segc;                 // of descriptors (t386_jit.h: jit_segc)
+      t386_jit_segc = line.substring(9).toInt() != 0;
+      Serial.printf("jit segc %d\n", t386_jit_segc);
+    } else if (line.startsWith("jit grpu ")) {  // without paging: a block's accesses beside each other share one
+      extern int t386_jit_grpu;                 // check of the page map (0 off; 1: 16-bit addresses; 2, the default:
+      t386_jit_grpu = constrain(line.substring(9).toInt(), 0, 2);   // 32-bit ones too)
+      Serial.printf("jit grpu %d\n", t386_jit_grpu);
     } else if (line.startsWith("jit grp ")) {   // with paging, a block's accesses beside each other share one lookup
       extern int t386_jit_grp;                  // of the TLB (t386_jit.h)
       t386_jit_grp = constrain(line.substring(8).toInt(), 0, 2);   // (0 off; 2, the default: any two are a group)
       Serial.printf("jit grp %d\n", t386_jit_grp);
     } else if (line.startsWith("jit flrelax ")) {   // arithmetic flags at exits only a fault takes: exact (0), not
       extern int t386_jit_flrelax;                   // kept for reads (1), nor for plain stores (2) (t386_jit.h)
-      t386_jit_flrelax = constrain(line.substring(12).toInt(), 0, 2);
+      t386_jit_flrelax = constrain(line.substring(12).toInt(), 0, 4);   // (3: 2 without paging too; 4: no store into a block that overwrites them)
       Serial.printf("jit flrelax %d\n", t386_jit_flrelax);
+    } else if (line.startsWith("jit live ")) {   // rewritten operands read at their known host address (1) or
+      extern int t386_jit_live;                  // through the RAM base register (0) (t386_jit.h)
+      t386_jit_live = constrain(line.substring(9).toInt(), 0, 1);
+      Serial.printf("jit live %d\n", t386_jit_live);
+    } else if (line.startsWith("jit vgain ")) {   // a byte's store into the VGA's window made for the one plane
+      extern int t386_jit_vgain;                  // written, in its block (1), or the usual way (0) (t386_jit.h)
+      t386_jit_vgain = constrain(line.substring(10).toInt(), 0, 1);
+      Serial.printf("jit vgain %d\n", t386_jit_vgain);
+    } else if (line == "jit known" || line.startsWith("jit known ")) {   // known loops done by their own routines
+      extern int t386_jit_known;                                         // (1) or as any code (0) (t386_jit_known.h)
+      extern uint32_t t386_jit_known_calls, t386_jit_known_passes, t386_jit_known_left;
+      if (line.length() > 10) t386_jit_known = constrain(line.substring(10).toInt(), 0, 1);
+      Serial.printf("jit known %d: %u calls did %u passes, %u calls did none\n", t386_jit_known,
+                    (unsigned)t386_jit_known_calls, (unsigned)t386_jit_known_passes, (unsigned)t386_jit_known_left);
+    } else if (line == "d32" || line.startsWith("d32 ")) {   // DOS/4GW programs started under DOS/32A (t386_d32.h):
+      extern uint32_t t386_d32_seen, t386_d32_swaps;         // 1 on, 0 off, until the next start
+      extern char t386_d32_last[];                           // (the setting: dos32a = in the machine's ini file)
+      if (line.length() > 4) t386_d32_mode = line.substring(4).toInt() != 0;
+      Serial.printf("d32 %d: %u loaders met, %u swapped; last: %s\n", t386_d32_mode, (unsigned)t386_d32_seen,
+                    (unsigned)t386_d32_swaps, t386_d32_last);
     } else if (line == "jit x87fast 0" || line == "jit x87fast 1") {   // x87 runs in host registers off or on (t386_jit.h)
       extern int t386_jit_x87fast;
       t386_jit_x87fast = line.endsWith("1");
@@ -1180,12 +1257,18 @@ static bool file_exists(const char* path) {
 
 // [pc] ne2000_irq = <n>: the network card's interrupt, 9 unless set (tiny386's). Some NE2000 drivers don't work on 9
 // (the second interrupt controller's line that stands in for 2): 3, say, for them.
-static int ne2000_ini_handler(void*, const char* section, const char* name, const char* value) {
+// [pc] vga = cirrus | std: a Cirrus Logic GD5446 (t386_cirrus.h; a driver for it can draw with its blitter and
+// hardware cursor) with its own VGA BIOS (built in: vgabios-cirrus.bin, unless the ini names one), or tiny386's VGA.
+// [pc] dos32a = 1|0: programs that come with DOS/4GW started under DOS/32A (t386_d32.h), or not; 1 without the line.
+static int extra_ini_handler(void*, const char* section, const char* name, const char* value) {
   if (!strcmp(section, "pc") && !strcmp(name, "ne2000_irq")) {
     const int irq = atoi(value);
     if (irq == 3 || irq == 5 || irq == 7 || irq == 9 || irq == 10 || irq == 11 || irq == 15) t386_ne2000_irq = irq;
     else Serial.printf("config: ne2000_irq = %s: not a free interrupt (3, 5, 7, 9, 10, 11, 15), 9 kept\n", value);
   }
+  if (t386_d32_ini(section, name, value) < 0)
+    Serial.printf("config: dos32a = %s: not 0 or 1, %d kept\n", value, t386_d32_mode);
+  if (t386_cirrus_ini(section, name, value) < 0) Serial.printf("config: vga = %s: not cirrus or std\n", value);
   return 1;
 }
 
@@ -1273,8 +1356,15 @@ static void load_config(PCConfig& conf, bool have_sd) {
   if (have_sd && ini_parse(FD_INI, fd_ini_handler, &g_install_mode) == 0 && g_install_mode) fd_install_finish();
   if (have_sd && ini_parse(ini.c_str(), parse_conf_ini, &conf) == 0) {
     Serial.printf("config: %s\n", ini.c_str());
-    ini_parse(ini.c_str(), ne2000_ini_handler, nullptr);
+    ini_parse(ini.c_str(), extra_ini_handler, nullptr);
     if (t386_ne2000_irq != 9) Serial.printf("config: the network card on IRQ %d\n", t386_ne2000_irq);
+    if (t386_d32_mode != 1) Serial.printf("config: dos32a = %d\n", t386_d32_mode);
+    if (t386_cirrus_wanted) {
+      const char* b = conf.vga_bios ? strrchr(conf.vga_bios, '/') : nullptr;
+      b = b ? b + 1 : conf.vga_bios;
+      if (!b || !strcmp(b, "vgabios.bin")) conf.vga_bios = "vgabios-cirrus.bin";   // (tiny386's: not for this card)
+      Serial.printf("config: a Cirrus GD5446 VGA (BIOS %s)\n", conf.vga_bios);
+    }
   } else if (have_sd) {
     if (file_exists("/sdcard/hda.img")) conf.disks[0] = "/sdcard/hda.img";
     if (file_exists("/sdcard/cda.iso")) conf.disks[2] = "/sdcard/cda.iso", conf.iscd[2] = 1;
@@ -1437,6 +1527,7 @@ void loop() {
       t386_ram_written(0, g_pc->phys_mem_size);   // (the translator's blocks there go)
       g_pc->reset_request = 1;
     }
+    const uint32_t halts0 = t386_halt_steps;
     pc_step(g_pc);
     if (g_pc->shutdown_state == 8 && !g_pc_off) {   // the OS turned it off (APM): off, as by its power button
       g_pc_off = true;
@@ -1446,5 +1537,6 @@ void loop() {
     asm volatile("csrr %0, minstret" : "=r"(n));
     g_hpc_cyc += c - c0;
     g_hpc_ins += n - n0;
+    if (t386_halt_steps == halts0) g_busy_cyc += c - c0;
   }
 }

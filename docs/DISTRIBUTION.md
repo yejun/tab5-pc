@@ -8,11 +8,15 @@ is not a legal review.
 ## Compiled firmware
 
 A firmware image contains tiny386, FMOPL, SeaBIOS, ESP-Hosted, the Arduino core, ESP-IDF's libraries, M5Unified,
-M5GFX and LVGL (with its fonts), as listed in `THIRD_PARTY_NOTICES.md`. Each released image is published on the
+M5GFX and LVGL (with its fonts), as listed in `THIRD_PARTY_NOTICES.md`, and from this repository the Cirrus card's
+emulation ported from QEMU (MIT) and DOS/32A 9.1.2 (its licence asks for its copyright notice and licence with the
+binary, and for "This product uses DOS/32 Advanced DOS Extender technology." in the documentation; a derived product
+may not be called DOS/32A). Each released image is published on the
 GitHub release page together with:
 
 1. **`tab5-pc-<version>-NOTICES.txt`**: the notices and full license texts of everything in the image (MIT, BSD,
-   Apache-2.0 with ESP-IDF's component list, LGPL-2.1, LGPL-3.0 with GPL-3.0, OFL-1.1, Font Awesome's terms).
+   Apache-2.0 with ESP-IDF's component list, LGPL-2.1, LGPL-3.0 with GPL-3.0, OFL-1.1, Font Awesome's terms,
+   DOS/32A's licence with its acknowledgment, QEMU's Cirrus notice).
 2. **`tab5-pc-<version>-source.tar.gz`**: the corresponding source: this repository at the release tag; tiny386 and
    ESP-Hosted as fetched and patched (FMOPL among them); the BIOS images and SeaBIOS's source at the pinned commit with
    tiny386's patch and config; the Arduino core's source as built (the board package's `cores/` and `libraries/`,

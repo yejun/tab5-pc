@@ -145,7 +145,8 @@ right button, tap and touch again to drag. DOS programs need a mouse driver (CTM
 off; tap it: on again, starting afresh; the PC also goes off when its system powers it off, e.g. FreeDOS's
 `FDAPM POWEROFF`), **RESET** (hold it a second), **PAUSE** (the PC's picture dims and stays still, the sound
 stops) and **SETUP** (the settings panel); on the right the power light (green on, amber paused), the disk light (amber; both dim when off, as a real LED's
-lens), the **CD-ROM** tray, a **camera** (screenshots) and the battery (red when low). A ring
+lens), the **CPU** bar (10 segments: how much of the time the PC kept the emulator busy rather than halted, measured
+every quarter second), the **CD-ROM** tray, a **camera** (screenshots) and the battery (red when low). A ring
 fills around POWER's or RESET's icon while you hold it; a short tap on either does nothing while the PC runs.
 From November 15 to January 6 the side panels are dressed for the holidays (snow, a garland, presents and a
 snowman, a Santa hat on the camera), once the Tab5's clock has been set (opening its web page sets it; see
@@ -249,6 +250,8 @@ the one chosen in the panel); the Tab5 reads it when it starts:
 | `fill_cmos` | 1: the hard disks' geometry in the CMOS |
 | `bios`, `vga_bios` | other BIOS images on the card (the built-in SeaBIOS otherwise) |
 | `vga_force_8dm` | 0: text in the VGA's 9-dot cells (720 x 400); 8 dots wide otherwise (640 x 400, no stripes in shaded backgrounds) |
+| `vga` | `cirrus`: a Cirrus Logic GD5446 graphics card in place of tiny386's VGA (see below); `std` or no line: tiny386's |
+| `dos32a` | 1 or no line: programs that come with the DOS/4GW extender are started under DOS/32A (see below); 0: as they are |
 | `[cpu]` `gen` | 3, 4, 5, 6 = 386, 486, 586, 686 |
 | `fpu` | 1: an x87 maths coprocessor |
 
@@ -259,12 +262,31 @@ before the `CDROM.BAT` call in `C:\FDAUTO.BAT` (its CD-ROM driver): delete it to
 More disks: `.venv/bin/python tools/dosdisk.py new sdcard/E.IMG --mb 1000` makes an empty one (`hdc = /sdcard/E.IMG`);
 `dosdisk.py put` and `ls` copy files in and list them on the computer.
 
+**DOS/32A in place of DOS/4GW** (`dos32a`): DOS/4GW's way through every timer interrupt and every call to DOS is slow
+in this emulator, and DOS/32A, which the firmware holds, runs the same programs with far fewer of those trips (in
+two 3D games tested: a quarter more frames, and 9% faster). As such a program starts, DOS/32A is put in memory in
+place of DOS/4GW's loader; the file on the disk stays as it is (`firmware/tab5_386/src/t386_d32.h`). It is on unless
+the machine's ini file says `dos32a = 0`. Serial `d32 0|1` changes it until the next start, and `d32` alone tells
+what happened to the last such program. Not with a memory manager loaded (EMM386, JemmEx), and not for programs
+that start DOS4GW.EXE as a file of its own. This product uses DOS/32 Advanced DOS Extender technology.
+
+**The Cirrus card** (`vga = cirrus`): a Cirrus Logic GD5446 (PCI 1013:00B8) with its own VGA BIOS (SeaBIOS's Cirrus
+one, built in; `tools/build_seabios.sh` builds it). Its emulation is ported from QEMU's
+(`firmware/tab5_386/src/t386_cirrus.h`): the standard VGA as before, plus the Cirrus modes (8 to 32 bits a pixel,
+banked window and linear frame buffer), the blitter (fills, copies, colour expansion of text and patterns,
+transparency, the 16 raster operations) and the hardware cursor. Systems with a driver for the card draw with its
+blitter and hardware cursor instead of the CPU. Video memory is `vga_mem_size` (2 or 4 MB). Serial `S` shows the
+card's mode and the blits done.
+
 **The serial console** (USB): `.venv/bin/python tools/console.py "S"` prints the status; `tools/shot.py out.png`
 saves the PC's screen (`--panel`: the Tab5's). Commands are listed at the top of `firmware/tab5_386/tab5_386.ino`
-(e.g. `wifi on`, `vol <0-255>`, `reset`, `type <text>`). Some switch parts of the emulator off, to see whether a
-problem lies there: `jit 0|1` (the translator), `jit dir 0|1`, `jit grp 0|1|2`, `jit flrelax 0|1|2`, `jit rvc 0|1`,
-`jit invlpg 0|1`, `jit reval 0|1` (speed-ups of the translator, each on by default: see `firmware/tab5_386/src/t386_jit.h`
-and `t386_fast.h`), `pd 0|1` (the fast path's pre-decoded blocks), `steps auto [<us>]` or `steps <n>` (the devices
+(e.g. `wifi on`, `vol <0-255>`, `reset`, `type <text>`; `\n` is Enter, `\e` Esc, `\xHH` the key with HID code HH,
+`\a` the next key with Alt, `\w` a 0.2 s pause). Some switch parts of the emulator off, to see whether a
+problem lies there: `jit 0|1` (the translator), `jit dir 0|1`, `jit grp 0|1|2`, `jit grpu 0|1|2`, `jit flrelax 0-4`,
+`jit rvc 0|1`, `jit invlpg 0|1`, `jit reval 0|1`, `jit keep 0|1|2`, `jit live 0|1`, `jit vgain 0|1`, `jit segc 0|1`,
+`jit farfast 0|1`, `jit known 0|1`, `desc 0|1` (speed-ups of the translator and the CPU, each on by default: see
+`firmware/tab5_386/src/t386_jit.h` and `t386_fast.h`), `cirrus fastcopy 0|1` (the Cirrus blitter's plain copies a
+row at a time), `pd 0|1` (the fast path's pre-decoded blocks), `steps auto [<us>]` or `steps <n>` (the devices
 are polled between runs of instructions that last about us microseconds, 1500 by default, or of at most n
 instructions), `pit drop 0|1` (timer ticks missed while the PC was held up are dropped, the default, or raised
 afterwards; `pit` shows how many were dropped).
@@ -284,9 +306,13 @@ Notes from the development are in [`docs/NOTES.md`](docs/NOTES.md).
 
 This project's own code and documentation are under the MIT License (`LICENSE`). The exceptions in this repository are
 LVGL's configuration template (`lv_conf.h`, MIT), the Tab5 Keyboard's key table from M5Stack's M5Unit-KEYBOARD (MIT,
-in `keyboard.h`), the parts of the CPU code adapted from tiny386 (BSD-3-Clause), and the patches in `vendor/patches`,
-which contain tiny386's code (BSD-3-Clause, and MIT for its QEMU-derived files) and ESP-Hosted's (Apache-2.0). Their
-notices and full license texts are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `LICENSES/`.
+in `keyboard.h`), the parts of the CPU code adapted from tiny386 (BSD-3-Clause), the Cirrus card's emulation ported
+from QEMU (`t386_cirrus*.h`, MIT), DOS/32A 9.1.2 (`vendor/dos32a/dos32a.exe`, built into the firmware as
+`t386_dos32a_exe.h`; its own BSD-style licence, `vendor/dos32a/license.txt`), and the patches in `vendor/patches`,
+which contain tiny386's code (BSD-3-Clause, and MIT for its QEMU-derived files), SeaBIOS's (LGPL-3.0) and
+ESP-Hosted's (Apache-2.0). Their notices and full
+license texts are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `LICENSES/`. DOS/32A is Copyright (C)
+1996-2006 by Narech K.; this product uses DOS/32 Advanced DOS Extender technology.
 
 The firmware is built from more than this repository. The tools fetch these, and they are not kept here:
 

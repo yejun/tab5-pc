@@ -35,7 +35,7 @@ done
 [[ -f "$ROOT/vendor/tiny386/fmopl.inc" ]] || make -C "$ROOT/vendor/tiny386" prepare HOSTCC=${HOSTCC:-cc}
 # the BIOS images are built into the firmware, but not kept in the repository (SeaBIOS, LGPL-3): from vendor/*.bin
 B="$SKETCH/src/bios_rom.c"
-[[ -f "$B" && "$B" -nt "$ROOT/vendor/bios.bin" && "$B" -nt "$ROOT/vendor/vgabios.bin" ]] || "$ROOT/tools/gen_bios.sh"
+[[ -f "$B" && "$B" -nt "$ROOT/vendor/bios.bin" && "$B" -nt "$ROOT/vendor/vgabios.bin" && "$B" -nt "$ROOT/vendor/vgabios-cirrus.bin" ]] || "$ROOT/tools/gen_bios.sh"
 # The emulator's code is linked to run from PSRAM (tools/xip.ld), its bytes moved into the flash image after the link
 # (tools/xip_patch.py). The link finds "sections.ld" in the directory it runs in before the core's: ours, made from
 # the core's. XIP=0 tools/build.sh builds without, everything in flash as up to 1.7.0 (for comparisons).

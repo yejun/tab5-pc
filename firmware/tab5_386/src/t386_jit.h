@@ -73,6 +73,7 @@ static bool joverflow;      // the block didn't fit: abandoned
 // measure) keeps what was emitted before it as it is, and the instruction after it; so does E, for jumps, calls
 // and words that are data. Not in stubs and routines (jc_raw), whose callers count their words.
 int t386_jit_rvc = 1;         // serial "jit rvc 0": off
+int t386_jit_live = 1;        // serial "jit live 0": rewritten operands read through s9 (four instructions, not two)
 static bool jc_raw = true;    // none now
 static u32 *jc_first;         // an instruction with a 16-bit form (jc_first16), waiting for another: what follows
 static u32 jc_first16;        // it can move
@@ -717,6 +718,7 @@ enum {
 	EXIT_BUDGET,   // no instructions left for this step: at cpu->next_ip
 	EXIT_STOP,     // the interpreter, run from inside a block, stopped (exception, halt, interrupt due, ...)
 	EXIT_DEAD,     // a jump into a dead block's guarded entry (jit_invalidate): its code at jit_link_slot
+	EXIT_LINKF,    // EXIT_LINK from an exit with the call that stores the flags in the word before it (jt_link_exit_fl)
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -736,6 +738,8 @@ enum { JM_CODE16 = 1, JM_PROTECTED = 2, JM_STACK16 = 4, JM_IO = 8 /* IN and OUT 
 typedef struct JitLink {        // an exit of some block jumping straight into this one
 	u32 *slot;              // the exit (two words: jt_link_exit_cs)
 	u32 *rt;                // ... and the routine it called before (jit_t_lexit, the copy it reached)
+	u32 store;              // the word before the exit, if it is the call that stores the flags (EXIT_LINKF), else 0:
+	                        // the jump is there instead of it while the link skips it (jit_link_skip)
 	struct JitLink *next;
 } JitLink;
 
@@ -756,6 +760,8 @@ typedef struct JitBlock {
 	u32 born;               // cpu->cycle when it was translated
 	u8 ndyn;                // rewritten operands it reads where they are (jit_dynimm), and ...
 	u8 stale;               // dead, by a write to an operand a translation made now reads where it is: not revived
+	u8 dead_in;             // it overwrites the arithmetic flags before anything in it reads them or can leave it:
+	                        // a link into it needs none stored (jit_link_skip)
 	const u16 *dyn;         // ... each one's place (bytes from phys << 3 | size; after its code): writes to just
 	                        // those don't invalidate it
 	u32 *code;
@@ -891,7 +897,7 @@ static unsigned jit_generation;       // counts emptyings of the cache
 #define JIT_SAFEW 64
 static struct JitSafew { uword addr; u32 added; int len; } jit_safew[JIT_SAFEW];
 static u32 jit_added;                 // counts blocks put in the buckets
-static long jit_stat_invalidated, jit_stat_exit[6], jit_stat_volatile;
+static long jit_stat_invalidated, jit_stat_exit[7], jit_stat_volatile, jit_stat_skips, jit_stat_vgain;
 static long long jit_stat_ins, jit_stat_bytes;   // (past 2^31 in a long session)
 // the last invalidations (serial "jit inv"): the block, the write, where the writer was
 static struct { uword lin, waddr, cs, eip; u32 age; u16 nbytes; u8 wlen, how; } jit_inv_log[32];
@@ -918,7 +924,9 @@ static CPUI386 *jit_cpu;
 // t386_pagemap, a byte per 4 KB page of the address space: translated code's accesses go inline to RAM if it is 0
 // (loads: if it is >= 0). PM_SLOW (the sign bit) sends both to the slow path: on its own, for RAM pages just before
 // MMIO or the end of RAM (where an access of 2 or 4 bytes may run on into them); with PM_NOT_RAM, for those.
-enum { PM_RAM = 0, PM_CODE = 1, PM_CODE_NEXT = 2, PM_NOT_RAM = 0x40, PM_SLOW = 0x80, PM_IO = PM_SLOW | PM_NOT_RAM };
+// PM_ROM: the VGA BIOS's pages (i386.c's rom_wp), loads inline, stores to the slow path, where they are dropped.
+enum { PM_RAM = 0, PM_CODE = 1, PM_CODE_NEXT = 2, PM_ROM = 0x20, PM_NOT_RAM = 0x40, PM_SLOW = 0x80,
+       PM_IO = PM_SLOW | PM_NOT_RAM };
 #define JIT_MAP_OWN (1u << 16)   // pages that can be RAM (256 MB): beyond, PM_IO alone (see T386_JIT_PAGEMAP)
 static inline bool pm_io(uword p) { return (t386_pagemap[p] & PM_IO) == PM_IO; }
 
@@ -932,12 +940,29 @@ static inline unsigned jit_hash_of(uword lin) { return (lin ^ (lin >> 14)) & (JI
 // second. Then the product's top bits alone, one entry a slot, 1024 of them: lynx parsing a page, with Linux's
 // own, missed ~20 thousand times a second, its three busiest targets in one slot. Two entries a set and the fold:
 // QEMU's trace of that parse, 6.2% of its indirect jumps missing -> 0.8% with 512 sets (the 16 KB of before),
-// 0.2% with 1024. But 1024 took 16 KB more internal RAM, and Wi-Fi, which takes what's left when it starts,
-// then moved files ~13% slower.)
-#define JIT_IJC_BITS 9   // (sets)
+// 0.2% with 1024. But 1024 took 16 KB more internal RAM, and Wi-Fi, which takes what's left when it starts, then
+// moved files ~13% slower.) A big protected-mode system's 16-bit code (every RET a target, each call site its own)
+// missed 512 sets nearly every time: typing in its text editor, 15 thousand trips through the dispatcher a second,
+// 83% of them to an address without an entry; with 4096 sets 96% fewer. So now 4096, in PSRAM (128 KB; internal RAM
+// 16 KB freed).
+#ifdef JIT_IJC_BITS_OVR   // (measurement: another size)
+#define JIT_IJC_BITS JIT_IJC_BITS_OVR
+#else
+#define JIT_IJC_BITS 12   // (sets)
+#endif
 #define JIT_IJC (1 << JIT_IJC_BITS)
 #define JIT_IJC_MUL 0x9e3779b1u
-static struct JitIjc { uword lin, cs_base, mode; u32 *code; } jit_ijc[2 * JIT_IJC];
+static struct JitIjc { uword lin, cs_base, mode; u32 *code; } *jit_ijc;   // [2 * JIT_IJC] (jit_init)
+// The sets given an entry with paging since the last TLB flush (jit_ijc_unmap marks only theirs stale; more than
+// JIT_IJC_LIVE of them: all looked at)
+#define JIT_IJC_LIVE 2048
+static u16 *jit_ijc_live;
+static int jit_ijc_nlive;
+static inline void jit_ijc_note(unsigned set)
+{
+	if (jit_ijc_nlive < JIT_IJC_LIVE) jit_ijc_live[jit_ijc_nlive] = set;
+	jit_ijc_nlive++;
+}
 // A TLB flush (a write to CR3: a few hundred a second while Linux forks, 65 a second while a big protected-mode
 // system starts) ends what such an entry stands on, that its linear address holds its block's code: the page may be
 // another now. But
@@ -957,7 +982,10 @@ static int jit_reval = 1;     // (as the routines in the cache were made with)
 static long jit_stat_reval[4];   // jump cache entries kept so, and not (another page there); entries from other pages
 u32 *t386_jit_h_ijc(uword lin, uword eip, uword key, uword mode);
 u32 t386_jit_h_xval(u32 *xe);
-static inline unsigned jit_ijc_hash(uword lin) { return (u32) ((lin ^ lin >> 15) * JIT_IJC_MUL) >> (32 - JIT_IJC_BITS); }
+// sets in use: 2^jit_ijc_bits of the JIT_IJC (serial "jit ijc 9..12", to compare: the routines made again)
+int t386_jit_ijc_bits = JIT_IJC_BITS;
+static int jit_ijc_bits = JIT_IJC_BITS;
+static inline unsigned jit_ijc_hash(uword lin) { return (u32) ((lin ^ lin >> 15) * JIT_IJC_MUL) >> (32 - jit_ijc_bits); }
 
 // The linear pages whose code has entries that hold until the next TLB flush (the jump cache's, the blocks' entries
 // from other pages: jit_xentry), a bit each by a hash of the page number: an INVLPG for a page without one leaves
@@ -986,13 +1014,20 @@ static void jit_ijc_unmap(void)
 {
 	memset(jit_lin_code, 0, sizeof(jit_lin_code));
 	if (!jit_reval) {
-		memset(jit_ijc, 0xff, sizeof(jit_ijc));
+		memset(jit_ijc, 0xff, sizeof(*jit_ijc) * 2 * JIT_IJC);
 		return;
 	}
 	if (!jit_ijc_paged) return;
 	jit_ijc_paged = false;
-	for (struct JitIjc *e = jit_ijc; e < jit_ijc + 2 * JIT_IJC; e++)
-		if ((e->mode & (JIT_IJC_STALE | JM_PAGED)) == JM_PAGED) e->mode |= JIT_IJC_STALE;   // (not the empty ones)
+	if (jit_ijc_nlive <= JIT_IJC_LIVE) {
+		for (int i = 0; i < jit_ijc_nlive; i++)
+			for (struct JitIjc *e = &jit_ijc[jit_ijc_live[i]]; e < &jit_ijc[jit_ijc_live[i] + 2]; e++)
+				if ((e->mode & (JIT_IJC_STALE | JM_PAGED)) == JM_PAGED) e->mode |= JIT_IJC_STALE;
+	} else {
+		for (struct JitIjc *e = jit_ijc; e < jit_ijc + 2 * JIT_IJC; e++)
+			if ((e->mode & (JIT_IJC_STALE | JM_PAGED)) == JM_PAGED) e->mode |= JIT_IJC_STALE;   // (not the empty ones)
+	}
+	jit_ijc_nlive = 0;
 }
 
 static void jit_rt_restore(void);
@@ -1080,7 +1115,7 @@ static void jit_flush(void)
 	JIT_TR(TR_FLUSH, jit_generation, 0, 0);
 	jit_rt_restore();
 	jit_generation++;
-	memset(jit_ijc, 0xff, sizeof(jit_ijc));
+	memset(jit_ijc, 0xff, sizeof(*jit_ijc) * 2 * JIT_IJC);
 	if (jit_hash) memset(jit_hash, 0, sizeof(JitBlock *) * JIT_HASH);
 	jit_nblocks = 0;
 	jit_nlinks = 0;
@@ -1182,6 +1217,7 @@ static void jit_make_vga_writes(void);
 static void jit_make_shared(void);
 static u32 *jit_r_ijc, *jit_r_stop, *jit_r_interp, *jit_r_callc;   // the shared routines blocks jump to (jit_make_shared)
 static u32 *jit_r_x87wb;   // an x87 run's registers written back (jx_run), the state described by the two words after the call
+static u32 *jit_r_ldseg;   // ... loads a data segment register from jit_segc (jt_seg_load)
 static u32 *jit_r_cf, *jit_r_cond;   // ... and call: CF, a condition, of flags not known in the block (jt_cf, jt_cond)
 static u32 *jit_r_tlb[2][3], *jit_r_tlbs[6][2][3];   // (jit_r_tlbs: the segment's base added to t0 first)
 static u32 *jit_r_tlbg[2];   // a group's lookup (jt_grp_lead)
@@ -1189,6 +1225,7 @@ static u32 *jit_t_grp[2];    // ... and where it goes when it finds nothing (t38
 static u32 *jit_t_prd[3], *jit_t_pwr[2][3], *jit_t_prmw[3], *jit_t_leave, *jit_t_leave_f;   // (trampolines: jit_tramp)
 static u32 *jit_t_exit[5];   // leave with a reason, the x86 address in the word after the call (jt_exit)
 static u32 *jit_t_lexit;     // ... EXIT_LINK, a linkable exit not linked yet (jt_link_exit_cs)
+static u32 *jit_t_lexit_f;   // ... EXIT_LINKF, one with the flags' store before it (jt_link_exit_fl)
 static u32 *jit_t_bexit;     // ... EXIT_BUDGET at the block's start (its stub, one word: the dispatcher finds the address)
 static u32 *jit_t_cprd[3][32], *jit_t_cpwr[2][3][32];   // the compact stubs' routines, by size and register
 static u32 *jit_r_push[2][2][9];   // with paging, a push (jt_push_call): 16-bit stack or not, 2 or 4 bytes, of a0, s1-s8
@@ -1244,6 +1281,8 @@ static bool jit_init(CPUI386 *cpu)
 	jit_blocks = (JitBlock *) t386_jit_alloc(sizeof(JitBlock) * jit_max_blocks);
 	jit_hash = (JitBlock **) t386_jit_alloc(sizeof(JitBlock *) * JIT_HASH);
 	jit_chunk = (u16 *) t386_jit_alloc(sizeof(u16) * ((jit_cache_size >> JIT_CHUNK_SHIFT) + 1));   // (NULL: searched)
+	jit_ijc = (struct JitIjc *) t386_jit_alloc(sizeof(*jit_ijc) * 2 * JIT_IJC);
+	jit_ijc_live = (u16 *) t386_jit_alloc(sizeof(u16) * JIT_IJC_LIVE);
 	jit_ijc_phys = (uword *) t386_jit_alloc(sizeof(uword) * 2 * JIT_IJC);   // (NULL: no entry kept)
 	if (!jit_ijc_phys) jit_reval = t386_jit_reval = 0;
 	jit_links = (JitLink *) t386_jit_alloc(sizeof(JitLink) * jit_max_blocks * 2);
@@ -1259,7 +1298,7 @@ static bool jit_init(CPUI386 *cpu)
 	// the cache last, in what the tables left (smaller if no piece of memory is that big)
 	while (!(jit_cache = (u32 *) t386_jit_alloc(jit_cache_size)) && jit_cache_size > T386_JIT_CACHE_SIZE)
 		jit_cache_size -= 1 << 18;
-	if (!jit_cache || !jit_blocks || !jit_hash || !jit_links || !jit_page_blocks || !jit_buckets || !map || !jit_codelines ||
+	if (!jit_cache || !jit_blocks || !jit_hash || !jit_ijc || !jit_ijc_live || !jit_links || !jit_page_blocks || !jit_buckets || !map || !jit_codelines ||
 	    !jit_smc || !jit_dynimm || !jit_dynimm_pages || !jit_heat) {
 		fprintf(stderr, "jit: no memory, not used\n");
 		t386_jit_enabled = false;
@@ -1271,6 +1310,7 @@ static bool jit_init(CPUI386 *cpu)
 		map[p] = p >= jit_pages || (p >= 0xa0 && p < 0xc0) ? PM_IO : PM_RAM;
 	for (uword p = 0; p + 1 < (1u << 20) && p < map_n; p++)   // the RAM page before VGA memory, and the last one
 		if (map[p] == PM_RAM && map[p + 1] == PM_IO) map[p] = PM_SLOW;
+	for (uword p = 0xc0; p < 0xc0 + ((cpu_rom_wp_len + 0xfff) >> 12) && p < map_n; p++) map[p] |= PM_ROM;
 	t386_pagemap = map;
 	jp = jit_cache;
 	jlimit = jit_cache_end;
@@ -1341,18 +1381,43 @@ static void jit_sync_later(void *p, size_t n)
 
 // A linkable exit (two words: jal ra to jit_t_lexit, the x86 address) now a jump to target: a jal if it is near
 // enough (the address stays), else auipc / jalr in both words
-static void jit_patch_jump(u32 *slot, const u32 *target)
+static void jit_jump_words(u32 *at, const u32 *target)
 {
-	int off = (int) ((const u8 *) target - (const u8 *) slot);
+	int off = (int) ((const u8 *) target - (const u8 *) at);
 	if (off >= -(1 << 20) && off < (1 << 20)) {
-		slot[0] = rv_jal(off, X0);
+		at[0] = rv_jal(off, X0);
 	} else {
 		s32 lo = (s32) ((u32) off << 20) >> 20;
-		slot[0] = ((u32) off - (u32) lo) | (u32) T6 << 7 | 0x17;   // auipc t6, hi
-		slot[1] = RV_I(lo, T6, 0, X0, 0x67);                       // jalr x0, lo(t6)
+		at[0] = ((u32) off - (u32) lo) | (u32) T6 << 7 | 0x17;   // auipc t6, hi
+		at[1] = RV_I(lo, T6, 0, X0, 0x67);                       // jalr x0, lo(t6)
 	}
+}
+static void jit_patch_jump(u32 *slot, const u32 *target)
+{
+	jit_jump_words(slot, target);
 	jit_sync_later(slot, 8);   // (the dispatcher's: before translated code runs again)
 	JIT_SUM_OF(slot);
+}
+
+// A link from an exit with the flags' store before it (JitLink.store) into a block that overwrites the flags unread
+// (JitBlock.dead_in): the jump goes where the call was, and nothing is stored on the way (serial "jit flrelax 4").
+// What the block does first can't change while the link skips: a write to its code makes it dead, and then
+// (jit_link_unskip) the flags are stored again before whatever is at its address next.
+static void jit_link_skip(JitLink *l, const u32 *target, bool later)
+{
+	jit_jump_words(l->slot - 1, target);
+	if (later) jit_sync_later(l->slot - 1, 8);   // (the dispatcher's: before translated code runs again)
+	else t386_jit_sync(l->slot - 1, 8);
+	JIT_SUM_OF(l->slot);
+}
+static bool jit_link_skips(const JitLink *l) { return l->store && l->slot[-1] != l->store; }
+// ... and the call back, the jump after it as any link's (now: not only the dispatcher's)
+static void jit_link_unskip(JitLink *l, const u32 *target)
+{
+	l->slot[-1] = l->store;
+	jit_jump_words(l->slot, target);
+	t386_jit_sync(l->slot - 1, 12);
+	JIT_SUM_OF(l->slot);
 }
 
 // Arithmetic flags at exits that only a fault takes (serial "jit flrelax 0|1|2"; the blocks are made again). With
@@ -1367,14 +1432,31 @@ static void jit_patch_jump(u32 *slot, const u32 *target)
 // With 2, a store that turns a later instruction of its own block into one that reads the flags gets them so too
 // (none seen). The other flags (IF, DF, TF, IOPL...) are exact, and all of them are without paging, at every other
 // exit and under the trap flag. 0: exact everywhere.
-int t386_jit_flrelax = 2;
-static int jit_flrelax = 2;
+// 3: 2, and without paging too a plain store keeps no flags for the one way it leaves its block there, a store
+// into translated code (3D games under DOS extenders and every real-mode program run without paging; before,
+// each of their stores kept the flags of the instruction before it alive). The flags after such a store are as above.
+// 4: 3, and a block's end doesn't store its last flags when it jumps straight into a block that overwrites them
+// before anything in it reads them or (by the rules above) can leave it: the call that stores them is part of
+// each linkable exit, and such a link jumps from its place (jt_link_exit_fl, jit_link_skip). What it changes: an
+// interrupt taken at the start of such a block (its entry found no instructions left for the step) pushes the
+// arithmetic flags of an earlier instruction, and the block overwrites them when it goes on; a fault of that
+// block's first reads or plain stores finds them so too. When the block's code is written to, the links into it
+// store the flags again (jit_invalidate), so whatever is there next has them exact (a debugger's breakpoint).
+int t386_jit_flrelax = 4;
+static int jit_flrelax = 4;
 
 // With paging, the accesses of a block at one base's addresses share a TLB lookup (jt_grp_try); serial "jit grp":
 // 0 none, 1 groups of two accesses not on the stack or three of any kind, 2 (the default) of any two
 int t386_jit_grp = 2;
 static int jit_grp = 2;
+// Without paging the same, with one check of the page map (jt_grp_lead; three accesses or more: a lookup is some
+// fifteen instructions); serial "jit grpu": 0 none, 1 accesses with 16-bit addresses (real mode's, a 16-bit
+// stack's), 2 (the default) those with 32-bit addresses too (protected mode without paging: a DOS extender's)
+int t386_jit_grpu = 2;
+static int jit_grpu = 2;
 static int jit_rvc = 1;   // (t386_jit_rvc as the code in the cache was made with)
+static int jit_live = 1;  // (t386_jit_live, the same)
+static u8 *jit_mem_at;    // guest RAM's host address as the code in the cache has it (jt_host_hi)
 // blocks with groups, groups, their accesses as planned, and as made; lookups that went to C, those of them the
 // block was left for, blocks made again without groups
 static long jit_stat_grp[7];
@@ -1383,6 +1465,7 @@ static long jit_stat_grp[7];
 static uword jit_grp_off[JIT_GRP_OFF];   // (the address + 1: 0 is none)
 static bool jit_grp_hold;   // the next block made is the rest of one left at a group's lookup: without groups
 #define JIT_GRP_FAILS 8     // a block is left so this often, each time within JIT_GRP_SOON of the last: no groups
+#define JIT_GRPU_FAILS 1    // ... without paging (what its check refuses is refused again: the same stack, the same page)
 #define JIT_GRP_SOON 16     // (cpu->cycle >> 20: millions of instructions)
 static inline unsigned jit_grp_off_hash(uword lin) { return (lin ^ lin >> 8) & (JIT_GRP_OFF - 1); }
 
@@ -1437,6 +1520,7 @@ static int jt_dir_slot(int write, int bytes)
 	return -1;
 }
 static int jit_dir_was = 1;   // (t386_dir when the cache's blocks were made)
+static int jit_d32_was = 1;   // (t386_d32_mode likewise: t386_d32.h)
 int t386_jit_xlink = T386_JIT_XLINK;   // (serial "jit xlink N") 1: links into other pages' blocks (jit_xentry); 2: blocks across a
                           // page's end (jit_crossing_ok)
 static u32 *jit_xentry(JitBlock *b)
@@ -1524,9 +1608,10 @@ static void jit_unlink_into(JitBlock *b)
 {
 	for (JitLink *l = b->links, *next; l; l = next) {   // back to jit_t_lexit, and the link for another
 		next = l->next;
+		if (l->store) l->slot[-1] = l->store;   // (jit_link_skip)
 		l->slot[0] = rv_jal((int) ((u8 *) l->rt - (u8 *) l->slot), RA);
 		l->slot[1] = b->lin - b->cs_base;   // (its x86 address: overwritten by a far jump)
-		t386_jit_sync(l->slot, 8);
+		t386_jit_sync(l->slot - (l->store != 0), l->store ? 12 : 8);
 		JIT_SUM_OF(l->slot);
 		l->next = jit_link_free;
 		jit_link_free = l;
@@ -1597,6 +1682,9 @@ static void jit_invalidate(JitBlock *b)
 		t386_jit_sync(b->code, 8);
 		JIT_SUM_OF(b->code);
 		b->guarded = 1;
+		// (what is at its address next may read the flags: stored again on the way here. jit_revive)
+		for (JitLink *l = b->links; l; l = l->next)
+			if (jit_link_skips(l)) jit_link_unskip(l, b->code);
 	} else {
 		jit_unlink_into(b);
 	}
@@ -1724,6 +1812,19 @@ static void jit_dir_rewatch(void)
 			jit_mark_code_page(p, PM_CODE);   // (the TLB's write entries for it go)
 			memset(jit_codelines + p * 8, 0xff, 8);
 		}
+	}
+	for (int i = 0; i < keep_npt; i++) {   // and the kept entries' page tables (t386_fast.h, ftlb_keep), as there is room
+		const uword p = keep_pt[i].pg;
+		keep_pt[i].watched = 0;
+		if (p >= jit_pages) continue;
+		if (!(jit_watch[p >> 3] >> (p & 7) & 1)) {
+			if (jit_nwatch == JIT_WATCH) continue;
+			jit_watch_list[jit_nwatch++] = p;
+			jit_watch[p >> 3] |= 1 << (p & 7);
+		}
+		jit_mark_code_page(p, PM_CODE);
+		memset(jit_codelines + p * 8, 0xff, 8);
+		keep_pt[i].watched = 1;
 	}
 }
 
@@ -2015,6 +2116,7 @@ typedef struct {
 	int refund;         // instructions of the block from the one it is made in (charged on entry, not done if it
 	                    // leaves the block)
 	u8 redo;            // a write's: the instruction can be done again from its start (nothing else changed yet)
+	u8 vga;             // a write's: tried as a store to the VGA's one plane first (jt_store): the usual check here
 	const void *fn;     // STUB_FCALL's helper, and its a1, a2 (-1: as they are)
 	s32 a1, a2;
 	u8 x87;             // made in an x87 run (jx_run): its registers are written back (x87d0, x87d1) before leaving
@@ -2136,6 +2238,33 @@ static void jt_link_exit_cs(uword eip, uword cs_base)   // (the slot: jal ra to 
 }
 
 static void jt_link_exit(uword eip) { jt_link_exit_cs(eip, jt_cs_base); }
+static void jt_flags_store(void);
+static u32 *jt_fstore_of(int pf, int pf_bits);
+static bool jt_pf_late(void);
+
+// ... with the flags stored on the way if they are pending: at once (jt_flags_store), or (jt_pf_late: no store
+// came before) by the call in the word before the exit, which a link into a block that needs none skips
+// (jit_link_skip). A block's exits each have their own then: the flags stay pending for the next one.
+static void jt_link_exit_fl(uword eip)
+{
+	if (!jt_pf_late()) {
+		jt_flags_store();
+		jt_link_exit(eip);
+		return;
+	}
+	u32 *const f = jt_fstore_of(jt_pf, jt_pf_bits);
+	const int off = (int) ((u8 *) f - (u8 *) jp);
+	if (((jt_mode & JM_PAGED) && (jt_cs_base + eip) >> 12 != jt_lin >> 12) || off < -(1 << 20) || off >= (1 << 20)) {
+		const bool stored = jt_pf_stored;   // (not for the block's other exit)
+		jt_flags_store();
+		jt_link_exit(eip);
+		jt_pf_stored = stored;
+		return;
+	}
+	E(rv_jal(off, RA));
+	E(rv_jal((int) ((u8 *) jit_t_lexit_f - (u8 *) jp), RA));
+	E(eip);
+}
 
 // ---- registers
 static inline int jt_sext(int d, int s, int bits)
@@ -2181,6 +2310,23 @@ static void jt_set_r(int r, int s, int bits, bool zext)
 		e_slli(A6, A6, 8);
 		e_or(h, h, A6);
 	}
+}
+
+// Guest RAM stays where it is for as long as the code in the cache lives (jit_mem_at: t386_jit_exec empties the cache
+// if it ever moved), so the host address of a physical one is known here: d = its upper part, the low 12 bits
+// returned, for the load's offset (lui + load: two instructions; through s9 it took four). Serial "jit live 0": as
+// before, d = the whole address and 0 returned.
+static int jt_host_hi(int d, uword phys)
+{
+	if (!jit_live) {
+		e_li(d, phys);
+		e_add(d, d, R_MEM);
+		return 0;
+	}
+	const u32 a = (u32) (uintptr_t) jit_mem_at + phys;
+	const s32 lo = (s32) (a << 20) >> 20;
+	e_lui(d, a - (u32) lo);
+	return lo;
 }
 
 // ---- memory
@@ -2257,9 +2403,8 @@ static void jt_ea_indexed(const JIns *in, int extra, bool bit_index)
 			else from = jg[in->base];
 		}
 		if (in->disp_dyn) {   // rewritten by the program: read where it is (as jt_imm)
-			e_li(T1, jt_cs_base + in->eip + jt_phys_off + in->disp_at);
-			e_add(T1, T1, R_MEM);
-			e_lw(T1, T1, 0);
+			const int lo = jt_host_hi(T1, jt_cs_base + in->eip + jt_phys_off + in->disp_at);
+			e_lw(T1, T1, lo);
 			if (extra) e_addi(T1, T1, extra);
 			if (from < 0) e_mv(T0, T1);
 			else e_add(T0, from, T1);
@@ -2352,6 +2497,7 @@ static void jt_load(int d, int bytes)
 		st->resume = jp;
 		return;
 	}
+	jt_sample_ok = false;   // (the address was this access's: jt_store)
 	e_srli(T1, T0, 12);
 	e_add(T1, T1, R_MAP);
 	e_lb(T1, T1, 0);
@@ -2365,6 +2511,14 @@ static void jt_load(int d, int bytes)
 	st->resume = jp;
 }
 
+// Without paging, a byte's store whose address lies in the VGA's window at A0000 as its block is made (jt_sample),
+// while one plane is written (a 3D game's columns, a plane at a time; t386_vga_fw.h: T386_FW_PLANE1), is tried as that
+// first, in the block: the window's check and the plane's place, ten instructions, where the usual check, its stub
+// and the routine (jit_vga_wr) took some thirty for the same byte. An address outside the window, or another write
+// mode by then: the usual check, in the stub. Serial "jit vgain 0|1"; the blocks are made again.
+int t386_jit_vgain = 1;
+static int jit_vgain = 1;
+
 // store bytes of s at linear address t0
 static void jt_store(int s, int bytes)
 {
@@ -2377,6 +2531,29 @@ static void jt_store(int s, int bytes)
 		else if (bytes == 2) e_sh(s, T1, 0);
 		else e_sw(s, T1, 0);
 		st->resume = jp;
+		return;
+	}
+	const bool sampled = jt_sample_ok;
+	jt_sample_ok = false;
+	if (jit_vgain && bytes == 1 && sampled && jt_sample - 0xa0000 < 0x10000 && t386_vga_fw.in_plane1 && s != T0 &&
+	    s != T1 && s != T6) {
+		const u32 a = (u32) (uintptr_t) &t386_vga_fw.in_plane1;
+		const s32 lo = (s32) (a << 20) >> 20;
+		st->vga = 1;
+		st->size = 1;
+		st->reg = s;
+		e_lui(T1, -0xa0000);
+		e_add(T1, T0, T1);                    // t1: the offset in the window
+		e_srli(T6, T1, 16);
+		st->at = e_branch(BNE, T6, X0);
+		e_lui(T6, a - (u32) lo);
+		e_lw(T6, T6, lo);                     // the plane's byte for offset 0, or NULL
+		st->more[0] = e_branch(BEQ, T6, X0);
+		e_slli(T1, T1, 2);
+		e_add(T1, T1, T6);
+		e_sb(s, T1, 0);
+		st->resume = jp;
+		jit_stat_vgain++;
 		return;
 	}
 	e_srli(T1, T0, 12);
@@ -2516,6 +2693,12 @@ static void jt_flags_store(void)
 	if (f) e_call_near(f);
 	else jt_flags_store_code();
 	jt_pf_stored = true;
+}
+
+// The flags are pending and their store can wait for the block's exits (jt_link_exit_fl)
+static bool jt_pf_late(void)
+{
+	return jit_flrelax >= 4 && jt_pf > PF_DEAD && !jt_pf_stored && jt_fstore_of(jt_pf, jt_pf_bits);
 }
 
 static void jit_make_fstores(void)   // (jp: where)
@@ -2956,7 +3139,7 @@ u32 t386_jit_h_read(uword lin, int size) { return jit_h_read(lin, size); }
 int t386_jit_h_rmw(uword lin, int size)
 {
 	if (pm_io(lin >> 12) || pm_io((lin + size - 1) >> 12)) return 0;
-	if (lin + size > (uword) jit_cpu->phys_mem_size) return 0;
+	if (lin + size > (uword) jit_cpu->phys_mem_size || FTLB_ROM_PAGE(lin)) return 0;
 	if (jit_nwatch)   // (a region's page table: t386_code_write)
 		for (uword p = lin >> 12; p <= (lin + size - 1) >> 12; p++)
 			if (jit_watched(p)) ftlb_dir_pt_written(p);
@@ -2980,7 +3163,7 @@ static u32 jit_h_write(uword lin, int size, u32 v, bool redo)
 		return 0;
 	}
 	if (in_iomem(lin) && cpu->cb.iomem_write8) { fast_io_write(cpu, lin, size, v); return 0; }
-	if (lin + size > (uword) cpu->phys_mem_size) return 0;
+	if (lin + size > (uword) cpu->phys_mem_size || rom_wp(cpu, lin)) return 0;
 	long inv = jit_stat_invalidated;
 	t386_code_write(lin, size);   // (if there is code in those lines)
 	if (redo && jit_stat_invalidated != inv) return 1;
@@ -3070,6 +3253,7 @@ static u32 jit_h_pwrite(uword lin, int size, u32 v, bool redo)
 		jit_pfault = 1;
 		return 0;
 	}
+	if (rom_wp(cpu, pa)) return 0;   // (the VGA BIOS: read-only, i386.c)
 	t386_code_write(pa, size);
 	if (redo && jit_stat_invalidated != inv) { jit_pfault = 1; return 0; }
 	u8 *p = cpu->phys_mem + pa;
@@ -3102,7 +3286,8 @@ uintptr_t t386_jit_h_grp(uword lin, uword last, const u32 *ra, int write)
 	uword pa;
 	bool never = true;
 	jit_stat_grp[4]++;
-	if (last >> 12 == pg) {
+	if (!(cpu->cr0 & (1u << 31))) ;   // (no paging: the block's own check has said all there is)
+	else if (last >> 12 == pg) {
 		if (!translate_lpgno(cpu, write ? 2 : 1, pg, lin, cpu->cpl, &pa)) {
 			cpu->cr2 = cr2;   // (not raised here)
 			never = false;
@@ -3119,9 +3304,10 @@ uintptr_t t386_jit_h_grp(uword lin, uword last, const u32 *ra, int write)
 		const u16 now = cpu->cycle >> 20;
 		if ((u16) (now - b->gmiss) > JIT_GRP_SOON) b->fails = 0;
 		b->gmiss = now;
-		if (++b->fails > JIT_GRP_FAILS) {
+		if (++b->fails > (cpu->cr0 & (1u << 31) ? JIT_GRP_FAILS : JIT_GRPU_FAILS)) {
 			jit_grp_off[jit_grp_off_hash(b->lin)] = b->lin + 1;
-			jit_invalidate(b);
+			b->stale = 1;   // (not revived: that would be the block with its groups again, left again, and
+			jit_invalidate(b);   // after a few rounds taken for code that rewrites itself; seen in a memory benchmark)
 			jit_stat_grp[6]++;
 		}
 	}
@@ -3743,10 +3929,68 @@ static int jit_h_fpu(CPUI386 *cpu, u32 op, uword seg, uword off, uword eip, uwor
 }
 
 static long jit_stat_pm[8];   // protected mode from translated code: segment loads, far CALL, JMP, RETF, IRET, INT
+
+// Segment loads in 16-bit protected-mode programs come by the tens of thousands a second (a 16-bit GUI: ES and DS,
+// around every far pointer), each through tiny386's set_seg: the thunk, the descriptor's two words through the TLB,
+// its checks. jit_segc remembers what the last load of a selector found: the descriptor's two words, where they
+// are in host memory, and the base, limit and flags they gave. jit_r_ldseg (jit_make_runtime), called by blocks,
+// takes a load from there when the selector is the entry's, nothing that decides where the descriptor is has
+// changed (CR0, the table's base and limit, the TLB's emptyings and INVLPGs: the page's mapping), and the two words
+// are still what they were; else the block goes on to jit_h_ldseg as before, which fills the entry.
+// Serial "jit segc 0|1".
+typedef struct {
+	u32 sel;          // the selector, all 16 bits (0: free; a null selector is never kept)
+	const u32 *host;  // its descriptor
+	u32 w1, w2;       // ... as read
+	u32 base, limit, flags;   // what set_seg made of them
+	u32 gen;          // t386_tlb_gen + t386_tlb_page_gen (both only grow: the sum changes when either does)
+	u32 cr0;
+	u32 tboff;        // the table: where its base is in the CPU state (the limit follows), and both
+	u32 tbase, tlimit;
+} JSegC;
+#define JIT_SEGC_N 64
+static JSegC jit_segc[JIT_SEGC_N];
+int t386_jit_segc = 1;
+static int jit_segc_on = 1;
+static long jit_stat_segc[2];   // entries filled; loads taken from the cache
+_Static_assert(offsetof(JSeg, limit) == offsetof(JSeg, base) + 4, "a segment's limit follows its base");
+_Static_assert(offsetof(CPUI386, gdt.limit) == offsetof(CPUI386, gdt.base) + 4, "the GDT's limit follows its base");
+_Static_assert(sizeof(JSegC) == 48 && sizeof(JSeg) == 16, "jit_r_ldseg's index, and its segment number");
+
+static void jit_segc_fill(CPUI386 *cpu, int s, uword sel)   // after set_seg(s, sel) passed
+{
+	const uword off = sel & ~7;
+	const u32 tboff = sel & 4 ? (u32) SEG_BASE_OFF(SEG_LDT) : (u32) CPU_OFF(gdt.base);
+	const u32 *tb = (const u32 *) ((const u8 *) cpu + tboff);
+	uword la = tb[0] + off, pa = la;
+	if ((la & 0xfff) > 0xff8 || (la & 3)) return;
+	if (cpu->cr0 & CR0_PG) {
+		struct tlb_entry *ent = &(cpu->tlb.tab[(la >> 12) % tlb_size]);
+		if (ent->lpgno != la >> 12 || ent->pte_lookup[0][0]) return;
+		pa = ent->xaddr ^ la;
+	}
+	if (in_iomem(pa) || pa + 8 > (uword) cpu->phys_mem_size) return;
+	JSegC *e = &jit_segc[(sel >> 3) % JIT_SEGC_N];
+	e->host = (const u32 *) (cpu->phys_mem + pa);
+	e->w1 = e->host[0];
+	e->w2 = e->host[1];
+	e->base = cpu->seg[s].base;
+	e->limit = cpu->seg[s].limit;
+	e->flags = cpu->seg[s].flags;
+	e->gen = t386_tlb_gen + t386_tlb_page_gen;
+	e->cr0 = cpu->cr0;
+	e->tboff = tboff;
+	e->tbase = tb[0];
+	e->tlimit = tb[1];
+	e->sel = sel;
+	jit_stat_segc[0]++;
+}
+
 static int jit_h_ldseg(CPUI386 *cpu, int s, uword sel)   // (s | (JM_FLAT | JM_BASED) << 8: the block's)
 {
 	const int m = s >> 8;
 	s &= 0xff;
+	sel &= 0xffff;
 	jit_stat_pm[0]++;
 	__typeof__(cpu->seg[0]) was = cpu->seg[s];
 	if (!(sel & ~3) || !set_seg(cpu, s, sel)) return 1;
@@ -3756,6 +4000,7 @@ static int jit_h_ldseg(CPUI386 *cpu, int s, uword sel)   // (s | (JM_FLAT | JM_B
 		return 1;
 	}
 	JIT_NULLSEGS(cpu) = fast_nullsegs(cpu);
+	if (jit_segc_on && s != SEG_SS && s != SEG_CS) jit_segc_fill(cpu, s, sel);
 	return 0;
 }
 
@@ -3863,6 +4108,84 @@ static int jit_after(CPUI386 *cpu, const struct JitBefore *b, bool ok, uword nex
 // mode, from translated code (K_PMFAR): tiny386's pmcall, pmret or call_isr, as the fast path does them, without
 // going through it. op: the opcode (9A for a CALL, EA for a JMP), | 0x100 for a 16-bit operand size; a: the offset,
 // RETF's bytes to drop or INT's number; sel: the selector. As jit_h_interp's.
+// Far CALLs and RETFs at the same privilege level to a code segment (a 16-bit GUI: thousands a second, each a
+// far call between its modules) without tiny386's pmcall and pmret, which read the descriptor twice (to check it,
+// then in set_seg) and reach the stack through translate: the descriptor from jit_segc (as a data segment's load
+// takes it, the same checks that it is still what it was), checked as pmcall / __pmiret_check_cs_same check it,
+// the two stack slots through the fast path's TLB. Anything else (a gate, another privilege level, an expand-down
+// stack, a slot beyond SS's limit or across a page, a descriptor not in the cache) goes the usual way, whose CS
+// load then fills the cache. Serial "jit farfast 0|1".
+int t386_jit_farfast = 1;
+static long jit_stat_farfast[2];   // done here; went the usual way
+
+static const JSegC *jit_segc_get(CPUI386 *cpu, uword sel)
+{
+	const JSegC *e = &jit_segc[(sel >> 3) % JIT_SEGC_N];
+	if (!jit_segc_on || e->sel != sel || e->gen != t386_tlb_gen + t386_tlb_page_gen || e->cr0 != cpu->cr0) return NULL;
+	const u32 *tb = (const u32 *) ((const u8 *) cpu + e->tboff);
+	if (tb[0] != e->tbase || tb[1] != e->tlimit || e->host[0] != e->w1 || e->host[1] != e->w2) return NULL;
+	return e;
+}
+
+// The host address of size bytes at SS:off, if SS is expand-up, holds them, and the fast path's TLB maps their page
+// as RAM (write: for writing; a page with translated code: its blocks there go first, as for any write)
+static u8 *jit_far_stack(CPUI386 *cpu, uword off, int size, int write)
+{
+	const uword fl = cpu->seg[SEG_SS].flags;
+	if ((fl & 0xc) == 0x4 || off > cpu->seg[SEG_SS].limit - (size - 1) || cpu->seg[SEG_SS].limit < (uword) size - 1)
+		return NULL;
+	const uword lin = cpu->seg[SEG_SS].base + off;
+	u8 *host;
+	uword pa;
+	if ((lin & 0xfff) > (uword) (0x1000 - size) || fast_where(cpu, lin, size, write, &host, &pa) != 1) return NULL;
+	return host;
+}
+
+// A code segment's descriptor (w2) as CS for a far CALL or RETF at privilege level cpl to selector sel: allowed?
+static inline bool jit_far_cs_ok(uword w2, uword sel, int cpl)
+{
+	const int dpl = (w2 >> 13) & 3;
+	if (!((w2 >> 12) & 1) || !((w2 >> 8) & 8) || !((w2 >> 15) & 1)) return false;   // a code segment, present
+	if ((w2 >> 8) & 4) return dpl <= cpl && (int) (sel & 3) == cpl;                  // conforming
+	return dpl == cpl && (int) (sel & 3) == cpl;
+}
+
+static bool jit_far_fast(CPUI386 *cpu, int op, bool opsz16, uword a, uword sel)
+{
+	const int n = opsz16 ? 2 : 4;
+	const uword mask = cpu->seg[SEG_SS].flags & SEG_B_BIT ? 0xffffffff : 0xffff;
+	const uword sp = REGi(4);
+	const JSegC *e;
+	if (op == 0x9a) {   // CALL ptr16:16 / ptr16:32
+		sel &= 0xffff;
+		if (!(sel & ~3) || !(e = jit_segc_get(cpu, sel)) || !jit_far_cs_ok(e->w2, sel, cpu->cpl)) return false;
+		u8 *h1 = jit_far_stack(cpu, (sp - n) & mask, n, 1), *h2 = h1 ? jit_far_stack(cpu, (sp - 2 * n) & mask, n, 1) : NULL;
+		if (!h2) return false;
+		const u32 v1 = cpu->seg[SEG_CS].sel, v2 = cpu->next_ip;
+		memcpy(h1, &v1, n);
+		memcpy(h2, &v2, n);
+		set_sp(sp - 2 * n, mask);
+		cpu->next_ip = a;
+	} else {   // RETF [imm16]
+		const u8 *h1 = jit_far_stack(cpu, sp & mask, n, 0), *h2 = h1 ? jit_far_stack(cpu, (sp + n) & mask, n, 0) : NULL;
+		if (!h2) return false;
+		u32 ip = 0;
+		u16 cs;
+		memcpy(&ip, h1, n);
+		memcpy(&cs, h2, 2);
+		sel = cs;
+		if (!(sel & ~3) || !(e = jit_segc_get(cpu, sel)) || !jit_far_cs_ok(e->w2, sel, cpu->cpl)) return false;
+		set_sp(sp + 2 * n + a, mask);
+		cpu->next_ip = ip;
+	}
+	cpu->seg[SEG_CS].sel = sel;
+	cpu->seg[SEG_CS].base = e->base;
+	cpu->seg[SEG_CS].limit = e->limit;
+	cpu->seg[SEG_CS].flags = e->flags;
+	cpu->code16 = !(e->flags & SEG_D_BIT);
+	return true;
+}
+
 static int jit_h_pmfar(CPUI386 *cpu, u32 op, uword a, uword sel, uword eip, uword next)
 {
 	struct JitBefore st;
@@ -3872,6 +4195,18 @@ static int jit_h_pmfar(CPUI386 *cpu, u32 op, uword a, uword sel, uword eip, uwor
 	cpu->ip = eip;
 	cpu->next_ip = next;
 	jit_stat_pm[(op & 0xff) == 0x9a ? 1 : (op & 0xff) == 0xea ? 2 : (op & 0xff) == 0xcf ? 4 : (op & 0xff) == 0xcd ? 5 : 3]++;
+	const int o = op & 0xff;
+	if (o == 0x9a || o == 0xca || o == 0xcb) {
+		if (t386_jit_farfast && jit_far_fast(cpu, o, opsz16, a, sel)) {
+			jit_stat_farfast[0]++;
+			return jit_after(cpu, &st, true, next);
+		}
+		jit_stat_farfast[1]++;
+		ok = o == 0x9a ? pmcall(cpu, opsz16, a, sel, false) : pmret(cpu, opsz16, a, false);
+		if (ok && jit_segc_on) jit_segc_fill(cpu, SEG_CS, cpu->seg[SEG_CS].sel);
+		ftlb_check(cpu);
+		return jit_after(cpu, &st, ok, next);
+	}
 	switch (op & 0xff) {
 	case 0x9a: ok = pmcall(cpu, opsz16, a, sel, false); break;
 	case 0xea: ok = pmcall(cpu, opsz16, a, sel, true); break;
@@ -4017,7 +4352,7 @@ static void jit_make_shared(void)
 	e_xor(T2, T2, T0);
 	e_li(T1, JIT_IJC_MUL);
 	e_mul(T1, T1, T2);
-	e_srli(T1, T1, 32 - JIT_IJC_BITS);
+	e_srli(T1, T1, 32 - jit_ijc_bits);
 	e_slli(T1, T1, 5);
 	e_li(T2, (u32) (uintptr_t) jit_ijc);
 	e_add(T1, T1, T2);
@@ -4135,6 +4470,11 @@ static void jit_make_shared(void)
 	e_lw(A1, RA, 0);
 	e_addi(A2, RA, -4);
 	e_li(A0, EXIT_LINK);
+	jit_tramp((const void *) t386_jit_exit);
+	jit_t_lexit_f = jp;
+	e_lw(A1, RA, 0);
+	e_addi(A2, RA, -4);
+	e_li(A0, EXIT_LINKF);
 	jit_tramp((const void *) t386_jit_exit);
 	// the compact stubs' routines (jt_stub_compact), by size and register (not x0-x4, a6): a read's moves the value
 	// from t6 and goes on at the stub's resume, a write's moves the value to t6
@@ -4266,6 +4606,96 @@ static void jit_make_shared(void)
 	e_addi(SP, SP, 16);
 	e_jalr(X0, RA, 0);
 
+	// jit_r_ldseg: the segment register whose state is at a1 (& ~3) in the CPU's = selector a2, from jit_segc; a0 = 0 done,
+	// else nothing done (jit_h_ldseg's turn). Keeps a2 (zero-extended to 16 bits) and all but a0 a1 t6, as the call
+	// through the thunk that it stands in for keeps them (LES holds the offset in t2 meanwhile).
+	jit_r_ldseg = jp;
+	{
+		u32 *miss[12];
+		int n = 0;
+		e_addi(SP, SP, -16);
+		e_sw(T0, SP, 12);
+		e_sw(T1, SP, 8);
+		e_sw(T2, SP, 4);
+		jt_zext(A2, A2, 16);
+		e_srli(T0, A2, 3);
+		e_andi(T0, T0, JIT_SEGC_N - 1);
+		e_slli(T1, T0, 5);   // * 48
+		e_slli(T0, T0, 4);
+		e_add(T0, T0, T1);
+		e_li(T1, (u32) (uintptr_t) jit_segc);
+		e_add(T0, T0, T1);
+		e_lw(T1, T0, offsetof(JSegC, sel));
+		miss[n++] = e_branch(BNE, T1, A2);
+		e_li(T2, (u32) (uintptr_t) &t386_tlb_gen);
+		e_lw(T2, T2, 0);
+		e_li(T6, (u32) (uintptr_t) &t386_tlb_page_gen);
+		e_lw(T6, T6, 0);
+		e_add(T2, T2, T6);
+		e_lw(T1, T0, offsetof(JSegC, gen));
+		miss[n++] = e_branch(BNE, T1, T2);
+		e_lw(T1, T0, offsetof(JSegC, cr0));
+		e_lw(T2, R_CPU, CPU_OFF(cr0));
+		miss[n++] = e_branch(BNE, T1, T2);
+		e_lw(T6, T0, offsetof(JSegC, tboff));
+		e_add(T6, T6, R_CPU);
+		e_lw(T1, T0, offsetof(JSegC, tbase));
+		e_lw(T2, T6, 0);
+		miss[n++] = e_branch(BNE, T1, T2);
+		e_lw(T1, T0, offsetof(JSegC, tlimit));
+		e_lw(T2, T6, 4);
+		miss[n++] = e_branch(BNE, T1, T2);
+		e_lw(T6, T0, offsetof(JSegC, host));
+		e_lw(T1, T0, offsetof(JSegC, w1));
+		e_lw(T2, T6, 0);
+		miss[n++] = e_branch(BNE, T1, T2);
+		e_lw(T1, T0, offsetof(JSegC, w2));
+		e_lw(T2, T6, 4);
+		miss[n++] = e_branch(BNE, T1, T2);
+		e_lw(T1, T0, offsetof(JSegC, base));
+		e_andi(T6, A1, 1);   // (a1's low bits: the base the block's mode wants)
+		u32 *any = e_branch(BEQ, T6, X0);
+		miss[n++] = e_branch(BNE, T1, X0);
+		j_bind(any, jp);
+		e_andi(T6, A1, 2);
+		any = e_branch(BEQ, T6, X0);
+		e_lw(T2, R_CPU, SEG_BASE_OFF(SEG_CS));
+		miss[n++] = e_branch(BNE, T1, T2);
+		j_bind(any, jp);
+		e_andi(A1, A1, -4);
+		e_add(A1, A1, R_CPU);
+		e_lw(T2, T0, offsetof(JSegC, limit));
+		e_lw(T6, T0, offsetof(JSegC, flags));
+		e_sw(A2, A1, 0);
+		e_sw(T1, A1, offsetof(JSeg, base));
+		e_sw(T2, A1, offsetof(JSeg, limit));
+		e_sw(T6, A1, offsetof(JSeg, flags));
+		// the segment is not null now (its selector is not): its bit in JIT_NULLSEGS off
+		e_addi(A1, A1, -CPU_OFF(seg));
+		e_sub(A1, A1, R_CPU);
+		e_srli(A1, A1, 4);
+		e_li(T1, 1);
+		e_sll(T1, T1, A1);
+		e_lbu(T2, R_CPU, JIT_NS_OFF);
+		e_xori(T1, T1, -1);
+		e_and(T2, T2, T1);
+		e_sb(T2, R_CPU, JIT_NS_OFF);
+		e_li(T1, (u32) (uintptr_t) &jit_stat_segc[1]);
+		e_lw(T2, T1, 0);
+		e_addi(T2, T2, 1);
+		e_sw(T2, T1, 0);
+		e_li(A0, 0);
+		u32 *done = e_jump();
+		for (int i = 0; i < n; i++) j_bind(miss[i], jp);
+		e_li(A0, 1);
+		j_bind(done, jp);
+		e_lw(T0, SP, 12);
+		e_lw(T1, SP, 8);
+		e_lw(T2, SP, 4);
+		e_addi(SP, SP, 16);
+		e_jalr(X0, RA, 0);
+	}
+
 	// jit_r_callc: as jit_r_interp, for the C function in t6 (through t386_jit_thunk), with a1-a5 its arguments
 	jit_r_callc = jp;
 	e_addi(SP, SP, -16);
@@ -4303,8 +4733,8 @@ static struct { u32 key; u32 *code; } jit_x87_memo[JIT_X87_MEMO];   // its routi
 static u32 *jit_rt_copy[8], jit_rt_bytes;   // (t386_jit_block_at) the copies, the first first; a copy's size
 static int jit_rt_copies;
 static u32 *jit_rmw_chk[3];   // (jit_make_rmw_checks)
-#define JIT_RT(X) X(jit_fstore) X(jit_rmw_chk) X(jit_vga_wr) X(jit_r_x87wb) X(jit_r_ijc) X(jit_r_stop) X(jit_r_interp) X(jit_r_callc) X(jit_r_cf) X(jit_r_cond) X(jit_r_tlb) X(jit_r_tlbs) X(jit_r_tlbg) X(jit_t_prd) \
-		  X(jit_t_pwr) X(jit_t_prmw) X(jit_t_grp) X(jit_t_leave) X(jit_t_leave_f) X(jit_t_exit) X(jit_t_lexit) X(jit_t_bexit) X(jit_t_cprd) X(jit_t_cpwr) X(jit_r_push) X(jit_r_pop) X(jit_rt_at) X(jit_x87_free) X(jit_x87_end)
+#define JIT_RT(X) X(jit_fstore) X(jit_rmw_chk) X(jit_vga_wr) X(jit_r_x87wb) X(jit_r_ijc) X(jit_r_stop) X(jit_r_interp) X(jit_r_callc) X(jit_r_cf) X(jit_r_cond) X(jit_r_ldseg) X(jit_r_tlb) X(jit_r_tlbs) X(jit_r_tlbg) X(jit_t_prd) \
+		  X(jit_t_pwr) X(jit_t_prmw) X(jit_t_grp) X(jit_t_leave) X(jit_t_leave_f) X(jit_t_exit) X(jit_t_lexit) X(jit_t_lexit_f) X(jit_t_bexit) X(jit_t_cprd) X(jit_t_cpwr) X(jit_r_push) X(jit_r_pop) X(jit_rt_at) X(jit_x87_free) X(jit_x87_end)
 #define JIT_RT_MEMBER(v) __typeof__(v) v;
 static struct { JIT_RT(JIT_RT_MEMBER) } jit_rt_first;
 static void jit_rt_save(void)
@@ -4757,41 +5187,52 @@ static bool jt_idle_block(const JIns *ins, int n, uword start)
 #define JT_GRP_SPAN 1024   // a group's bytes at most (a member's offset is a load's or store's: below 2048)
 #define JT_MAX_GRPS 8
 typedef struct { u16 ver; u32 off; } JVn;
-static JVn jt_vn[8];
+static JVn jt_vn[8], jt_vn16[8];     // (jt_vn16: the registers' low halves, for 16-bit addresses)
+static JVn *jt_vnp = jt_vn;         // the numbering jt_vn_new, jt_vn_add and jt_vn_copy write
+static u8 jt_seg_ver[6];            // the segment registers' versions: a new one with every instruction not listed
 static u16 jt_vn_abs, jt_vn_next;   // the version of "no register" (an absolute address), and the next one
 static u8 jt_vn_wr;                 // the registers jt_vn_step's instruction writes
 static bool jt_vn_on;               // the numbering is done beside the code
-typedef struct { u16 kb, kx; u8 sc; u32 off; } JSite;
-typedef struct { JSite s; u8 bytes, write, ins, stack; s8 b, x; u32 c; } JSiteRec;   // (b, x, c: jt_site's)
+// (ks: the segment whose base is added as the code runs, + 1, and its version here, or 0; a16: a 16-bit address,
+// its registers numbered by their low halves (jt_vn16) and its offsets counted within 64 KB)
+typedef struct { u16 kb, kx, ks; u8 sc, a16; u32 off; } JSite;
+typedef struct { JSite s; u8 bytes, write, ins, stack; s8 b, x, seg; u32 c; } JSiteRec;   // (b, x, c, seg: jt_site's)
 // a group: its key, its bytes (span of them from offset lo), its instructions (first to last), and the span's start
 // as the registers are before the first one: b + (x << sc) + c
-typedef struct { u16 kb, kx; u8 sc, write, on, first, last; s8 b, x; u16 span; u32 lo, c; } JGrp;
+typedef struct { u16 kb, kx, ks; u8 sc, a16, write, on, first, last; s8 b, x, seg; u16 span; u32 lo, c; } JGrp;
 static JSiteRec jt_sites[JIT_MAX_INS * 2];
 static JGrp jt_grps[JT_MAX_GRPS];
 static int jt_nsites, jt_ngrps;
 static int jt_grp_i = -1;      // the instruction whose code is being made, if its accesses may be members (else -1)
 
+static inline bool jt_site_same(const JSite *a, const JSite *b)
+{
+	return a->kb == b->kb && a->kx == b->kx && a->ks == b->ks && a->sc == b->sc && a->a16 == b->a16;
+}
+static inline u32 jt_site_diff(const JSite *a, u32 lo) { return a->a16 ? (u16) (a->off - lo) : a->off - lo; }
 static void jt_vn_reset(void)
 {
-	for (int r = 0; r < 8; r++) { jt_vn[r].ver = r + 1; jt_vn[r].off = 0; }
+	for (int r = 0; r < 8; r++) { jt_vn[r].ver = r + 1; jt_vn[r].off = 0; jt_vn16[r] = jt_vn[r]; }
+	memset(jt_seg_ver, 0, sizeof jt_seg_ver);
 	jt_vn_abs = 9;
 	jt_vn_next = 10;
 }
-static void jt_vn_new(int r) { jt_vn[r].ver = jt_vn_next++; jt_vn[r].off = 0; jt_vn_wr |= 1 << r; }
-static void jt_vn_add(int r, u32 v) { jt_vn[r].off += v; jt_vn_wr |= 1 << r; }
-static void jt_vn_copy(int d, int s, u32 v) { jt_vn[d] = jt_vn[s]; jt_vn[d].off += v; jt_vn_wr |= 1 << d; }
+static void jt_vn_new(int r) { jt_vnp[r].ver = jt_vn_next++; jt_vnp[r].off = 0; jt_vn_wr |= 1 << r; }
+static void jt_vn_add(int r, u32 v) { jt_vnp[r].off += v; jt_vn_wr |= 1 << r; }
+static void jt_vn_copy(int d, int s, u32 v) { jt_vnp[d] = jt_vnp[s]; jt_vnp[d].off += v; jt_vn_wr |= 1 << d; }
 static void jt_vn_all(void)
 {
 	for (int r = 0; r < 8; r++) jt_vn_new(r);
 	jt_vn_abs = jt_vn_next++;
+	for (int s = 0; s < 6; s++) jt_seg_ver[s]++;
 }
 // the registers' numbering after instruction in (8-bit registers: 4-7 are AH CH DH BH, of registers 0-3)
-static void jt_vn_step(const JIns *in)
+// (lo16: the low halves' numbering, in which a 16-bit instruction counts as the 32-bit one does in the other)
+static void jt_vn_step1(const JIns *in, bool lo16)
 {
 	const u8 b = in->op;
-	const bool o32 = !in->opsz16, st16 = jt_mode & JM_STACK16, reg_e = in->has_modrm && in->mod == 3;
+	const bool o32 = lo16 || !in->opsz16, st16 = !lo16 && (jt_mode & JM_STACK16), reg_e = in->has_modrm && in->mod == 3;
 	const int rm = in->rm, reg = in->reg, w = in->opsz16 ? 2 : 4;
-	jt_vn_wr = 0;
 	switch (in->kind) {
 	case K_NOP: case K_TEST: case K_CLD: case K_STD: case K_SAHF: case K_FWAIT:
 		return;
@@ -4830,7 +5271,7 @@ static void jt_vn_step(const JIns *in)
 		else jt_vn_new(reg);
 		return;
 	case K_LEA:
-		if (o32 && !in->adsz16 && in->index < 0 && in->base >= 0 && !in->disp_dyn) jt_vn_copy(reg, in->base, in->disp);
+		if (o32 && (lo16 || !in->adsz16) && in->index < 0 && in->base >= 0 && !in->disp_dyn) jt_vn_copy(reg, in->base, in->disp);
 		else jt_vn_new(reg);
 		return;
 	case K_INCDEC:
@@ -4892,18 +5333,33 @@ static void jt_vn_step(const JIns *in)
 	}
 	jt_vn_all();
 }
+static void jt_vn_step(const JIns *in)
+{
+	jt_vn_wr = 0;
+	jt_vnp = jt_vn;
+	jt_vn_step1(in, false);
+	jt_vnp = jt_vn16;
+	jt_vn_step1(in, true);
+	jt_vnp = jt_vn;
+}
 
 // An access's address, as a site: type 0 the instruction's memory operand, 1 the stack's slot at ESP + d, 2 a MOV's
 // absolute address (A0-A3), 3 [EBP] (LEAVE). b, x: its base and index registers (-1: none); c: its constant, with
 // the segment's base. False: not one that can share (16-bit addresses, which wrap; a displacement the program
 // rewrites; a segment whose base isn't a constant here)
-static bool jt_site(JSite *s, const JIns *in, int type, int d, int *pb, int *px, u32 *pc)
+// Without paging (jit_grpu): 16-bit addresses too, counted within 64 KB by the registers' low halves, and
+// segments whose base is read as the code runs (ks: the group's lookup adds it; *pseg).
+static bool jt_site(JSite *s, const JIns *in, int type, int d, int *pb, int *px, u32 *pc, int *pseg)
 {
+	const bool paged = jt_mode & JM_PAGED;
+	bool a16 = false;
 	int seg, b = -1, x = -1, sc = 0;
 	u32 c = 0;
+	if (!paged && !jit_grpu) return false;
 	switch (type) {
 	case 0:
-		if (in->adsz16 || in->disp_dyn) return false;
+		if (in->disp_dyn) return false;
+		a16 = in->adsz16;
 		seg = in->seg >= 0 ? in->seg : in->dseg;
 		b = in->base;
 		x = in->index;
@@ -4911,31 +5367,42 @@ static bool jt_site(JSite *s, const JIns *in, int type, int d, int *pb, int *px,
 		c = in->disp;
 		break;
 	case 1:
-		if (jt_mode & JM_STACK16) return false;
+		a16 = jt_mode & JM_STACK16;
 		seg = SEG_SS;
 		b = 4;
 		c = (u32) d;
 		break;
 	case 2:
-		if (in->adsz16 || in->imm_dyn) return false;
+		if (in->imm_dyn) return false;
+		a16 = in->adsz16;
 		seg = in->seg >= 0 ? in->seg : SEG_DS;
 		c = in->imm;
 		break;
 	default:
-		if (jt_mode & JM_STACK16) return false;
+		a16 = jt_mode & JM_STACK16;
 		seg = SEG_SS;
 		b = 5;
 		break;
 	}
+	if (a16 && (paged || jt_base_imm(seg))) return false;
+	if (!a16 && !paged && jit_grpu < 2) return false;
+	s->ks = 0;
 	if (jt_base_imm(seg)) c += jt_cs_base;
-	else if (jt_based(seg)) return false;
-	s->kb = b >= 0 ? jt_vn[b].ver : jt_vn_abs;
-	s->kx = x >= 0 ? jt_vn[x].ver : 0;
+	else if (jt_based(seg)) {
+		if (paged) return false;
+		s->ks = (u16) (jt_seg_ver[seg] << 3 | (seg + 1));
+	}
+	const JVn *const vn = a16 ? jt_vn16 : jt_vn;
+	s->kb = b >= 0 ? vn[b].ver : jt_vn_abs;
+	s->kx = x >= 0 ? vn[x].ver : 0;
 	s->sc = sc;
-	s->off = c + (b >= 0 ? jt_vn[b].off : 0) + (x >= 0 ? jt_vn[x].off << sc : 0);
+	s->a16 = a16;
+	s->off = c + (b >= 0 ? vn[b].off : 0) + (x >= 0 ? vn[x].off << sc : 0);
+	if (a16) s->off &= 0xffff;
 	*pb = b;
 	*px = x;
 	*pc = c;
+	*pseg = seg;
 	return true;
 }
 
@@ -4955,9 +5422,10 @@ static bool jt_rmw_ins(const JIns *in);
 static void jt_grp_note(const JIns *in, int i, int type, int d, int bytes, bool write)
 {
 	JSiteRec *r = &jt_sites[jt_nsites];
-	int b, x;
+	int b, x, seg;
 	u32 c;
-	if (jt_nsites == JIT_MAX_INS * 2 || !jt_site(&r->s, in, type, d, &b, &x, &c)) return;
+	if (jt_nsites == JIT_MAX_INS * 2 || !jt_site(&r->s, in, type, d, &b, &x, &c, &seg)) return;
+	r->seg = seg;
 	r->bytes = bytes;
 	r->write = write;
 	r->ins = i;
@@ -4992,10 +5460,33 @@ static void jt_grp_sites(const JIns *in, int i)
 		jt_grp_note(in, i, 1, 0, w, false);
 		break;
 	case K_POP:   // (to memory: its own code; 16 bits into a register: jt_pop_call)
-		if ((b != 0x8f || in->mod == 3) && (w == 4 || (b == 0x8f ? in->rm : b & 7) == 4)) jt_grp_note(in, i, 1, 0, w, false);
+		if ((b != 0x8f || in->mod == 3) && (w == 4 || (b == 0x8f ? in->rm : b & 7) == 4 || !(jt_mode & JM_PAGED)))
+			jt_grp_note(in, i, 1, 0, w, false);
 		break;
 	}
 }
+// Without paging: a group whose span, by the registers as they are now (the block's start: its key's versions the
+// first ones), is not plain RAM to read, or to write (the VGA's window, a page with translated code) is not made:
+// its lookup would leave the block every time
+static bool jt_grp_sample_ok(const JGrp *g)
+{
+	const CPUI386 *cpu = jit_cpu;
+	if (g->kb > 9 || g->kx > 8 || g->ks >> 3) return true;   // (registers or a segment written by then: not known here)
+	u32 a = g->lo + (g->kb <= 8 ? cpu->gprx[g->kb - 1].r32 : 0) + (g->kx ? cpu->gprx[g->kx - 1].r32 << g->sc : 0);
+	if (g->a16) {
+		a &= 0xffff;
+		if (a + g->span > 0x10000) return false;
+	}
+	if (g->ks) a += cpu->seg[g->seg].base;
+	for (int k = 0; k < 2; k++) {
+		const uword pg = (a + (k ? g->span - 1 : 0)) >> 12;
+		if (pg >= (uword) cpu->phys_mem_size >> 12) return false;
+		if (g->write ? t386_pagemap[pg] != 0 : (s8) t386_pagemap[pg] < 0) return false;
+	}
+	return true;
+}
+static inline bool jt_is_sti(const JIns *in);
+static inline bool jt_is_movss(const JIns *in);
 // The group with the most accesses among those of instructions from..to, then the ones before and after it. A
 // group is worth its lookup with two accesses that would look up themselves, or three of any kind (a push or a pop
 // is a call of its routine, two words: jit_r_push); "jit grp 2": with any two
@@ -5009,20 +5500,26 @@ static void jt_grp_pick(int from, int to)
 		int cnt = 0, own = 0;
 		for (int k = 0; k < jt_nsites; k++) {
 			const JSiteRec *K = &jt_sites[k];
-			if (K->ins >= from && K->ins <= to && K->s.kb == A->s.kb && K->s.kx == A->s.kx && K->s.sc == A->s.sc &&
-			    K->s.off - A->s.off <= (u32) (JT_GRP_SPAN - K->bytes)) {
+			if (K->ins >= from && K->ins <= to && jt_site_same(&K->s, &A->s) &&
+			    jt_site_diff(&K->s, A->s.off) <= (u32) (JT_GRP_SPAN - K->bytes)) {
 				cnt++;
 				own += !K->stack;
 			}
 		}
-		if (cnt > best && (own >= 2 || cnt >= 3 || jit_grp > 1)) { best = cnt; at = a; }
+		if (jt_mode & JM_PAGED ? cnt > best && (own >= 2 || cnt >= 3 || jit_grp > 1) : cnt > best && cnt >= 3) {
+			best = cnt;
+			at = a;
+		}
 	}
 	if (at < 0) return;
 	const JSiteRec *A = &jt_sites[at], *L = NULL;
 	JGrp *g = &jt_grps[jt_ngrps++];
 	g->kb = A->s.kb;
 	g->kx = A->s.kx;
+	g->ks = A->s.ks;
 	g->sc = A->s.sc;
+	g->a16 = A->s.a16;
+	g->seg = A->seg;
 	g->lo = A->s.off;
 	g->span = 0;
 	g->write = g->on = 0;
@@ -5030,10 +5527,10 @@ static void jt_grp_pick(int from, int to)
 	g->last = 0;
 	for (int k = 0; k < jt_nsites; k++) {
 		const JSiteRec *K = &jt_sites[k];
-		if (K->ins < from || K->ins > to || K->s.kb != g->kb || K->s.kx != g->kx || K->s.sc != g->sc ||
-		    K->s.off - g->lo > (u32) (JT_GRP_SPAN - K->bytes))
+		if (K->ins < from || K->ins > to || !jt_site_same(&K->s, &A->s) ||
+		    jt_site_diff(&K->s, g->lo) > (u32) (JT_GRP_SPAN - K->bytes))
 			continue;
-		const int end = (int) (K->s.off - g->lo) + K->bytes;
+		const int end = (int) jt_site_diff(&K->s, g->lo) + K->bytes;
 		if (end > g->span) g->span = end;
 		g->write |= K->write;
 		if (K->ins < g->first) { g->first = K->ins; L = K; }
@@ -5041,10 +5538,17 @@ static void jt_grp_pick(int from, int to)
 	}
 	g->b = L->b;   // (the span's start from the first instruction's access: its address less its offset in the span)
 	g->x = L->x;
-	g->c = L->c - (L->s.off - g->lo);
-	jit_stat_grp[1]++;
-	jit_stat_grp[2] += best;
+	g->c = L->c - jt_site_diff(&L->s, g->lo);
 	const int first = g->first, last = g->last;
+	// (not after STI or a load of SS: the instruction after one of those runs with it, and a lookup that finds
+	// nothing leaves the block before its instruction; found by a test of such a pair)
+	if ((first > 0 && (jt_is_sti(&jt_ins[first - 1]) || jt_is_movss(&jt_ins[first - 1]))) ||
+	    (!(jt_mode & JM_PAGED) && !jt_grp_sample_ok(g)))
+		jt_ngrps--;   // (not this one; those beside it still)
+	else {
+		jit_stat_grp[1]++;
+		jit_stat_grp[2] += best;
+	}
 	jt_grp_pick(from, first - 1);
 	jt_grp_pick(last + 1, to);
 }
@@ -5053,7 +5557,8 @@ static void jt_grp_plan(int n, bool checked)
 {
 	jt_ngrps = jt_nsites = 0;
 	jt_grp_i = -1;
-	if (jit_grp && (jt_mode & JM_PAGED) && !checked && !jit_grp_hold && jit_grp_off[jit_grp_off_hash(jt_lin)] != jt_lin + 1) {
+	if ((jt_mode & JM_PAGED ? jit_grp : jit_grpu) && !checked && !jit_grp_hold &&
+	    jit_grp_off[jit_grp_off_hash(jt_lin)] != jt_lin + 1) {
 		jt_vn_reset();
 		for (int i = 0; i < n; i++) {
 			jt_grp_sites(&jt_ins[i], i);
@@ -5093,6 +5598,37 @@ static void jt_grp_lead(int i)
 	for (int k = 0; k < jt_ngrps; k++) {
 		JGrp *g = &jt_grps[k];
 		if (g->first != i) continue;
+		if (!(jt_mode & JM_PAGED)) {   // the span within 64 KB (16-bit addresses), its first and last page plain RAM
+			jt_grp_ea(g->b, g->x, g->sc, g->a16 ? (u32) (s32) (s16) g->c : g->c);
+			JStub *st = jt_stub(STUB_GRP);
+			if (g->a16) {
+				jt_zext(T0, T0, 16);
+				e_addi(T1, T0, g->span - 1);
+				e_srli(T1, T1, 16);
+				st->at = e_branch(BNE, T1, X0);
+			}
+			if (g->ks) {
+				e_lw(T6, R_CPU, SEG_BASE_OFF(g->seg));
+				e_add(T0, T0, T6);
+			}
+			e_srli(T1, T0, 12);
+			e_add(T1, T1, R_MAP);
+			e_lb(T1, T1, 0);
+			if (g->span > 1) {
+				e_addi(T6, T0, g->span - 1);
+				e_srli(T6, T6, 12);
+				e_add(T6, T6, R_MAP);
+				e_lb(T6, T6, 0);
+				e_or(T1, T1, T6);
+			}
+			st->more[0] = e_branch(g->write ? BNE : BLT, T1, X0);
+			e_add(R_GRP, T0, R_MEM);
+			st->a1 = g->span - 1;
+			st->a2 = g->write;
+			st->resume = jp;
+			g->on = 1;
+			continue;
+		}
 		jt_grp_ea(g->b, g->x, g->sc, g->c);
 		JStub *st = jt_stub(STUB_GRP);
 		const int dir = jt_dir_slot(g->write, g->span);
@@ -5125,15 +5661,15 @@ static bool jt_grp_try(const JIns *in, int type, int d, int bytes, int acc, int 
 {
 	JSite s;
 	const JGrp *g = NULL;
-	int b, x;
+	int b, x, seg;
 	u32 c;
-	if (jt_grp_i < 0 || !jt_site(&s, in, type, d, &b, &x, &c)) return false;
+	if (jt_grp_i < 0 || !jt_site(&s, in, type, d, &b, &x, &c, &seg)) return false;
 	for (int k = 0; k < jt_ngrps && !g; k++)
 		if (jt_grp_i >= jt_grps[k].first && jt_grp_i <= jt_grps[k].last) g = &jt_grps[k];
-	if (!g || !g->on || g->kb != s.kb || g->kx != s.kx || g->sc != s.sc || bytes > g->span ||
-	    s.off - g->lo > (u32) (g->span - bytes) || (acc && !g->write))
+	if (!g || !g->on || g->kb != s.kb || g->kx != s.kx || g->ks != s.ks || g->sc != s.sc || g->a16 != s.a16 ||
+	    bytes > g->span || jt_site_diff(&s, g->lo) > (u32) (g->span - bytes) || (acc && !g->write))
 		return false;
-	const int delta = (int) (s.off - g->lo);
+	const int delta = (int) jt_site_diff(&s, g->lo);
 	if (acc == 2) e_addi(T1, R_GRP, delta);
 	else if (acc == 1) {
 		if (bytes == 1) e_sb(reg, R_GRP, delta);
@@ -5204,8 +5740,9 @@ static bool jt_push_call(int s, int bytes, int store)
 // push s (bytes: the slot; store: what is written)
 static void jt_push(int s, int bytes, int store)
 {
-	if (jt_grp_try(NULL, 1, -bytes, store, 1, s)) {   // (a group's: no 16-bit stack)
-		e_addi(jg[4], jg[4], -bytes);
+	if (jt_grp_try(NULL, 1, -bytes, store, 1, s)) {   // (a group's)
+		if (jt_mode & JM_STACK16) { e_addi(A6, jg[4], -bytes); jt_set_r(4, A6, 16, false); }
+		else e_addi(jg[4], jg[4], -bytes);
 		jt_no_redo = true;
 		return;
 	}
@@ -5262,8 +5799,9 @@ static void jt_pop(int d, int bytes)
 	int to = d == A0 ? 0 : d == A1 ? 1 : -1;
 	for (int i = 0; i < 8; i++)
 		if (d == jg[i]) to = i + 2;
-	if (jt_grp_try(NULL, 1, 0, bytes, 0, d)) {   // (a group's: no 16-bit stack)
-		e_addi(jg[4], jg[4], bytes);
+	if (jt_grp_try(NULL, 1, 0, bytes, 0, d)) {   // (a group's)
+		if (jt_mode & JM_STACK16) { e_addi(A6, jg[4], bytes); jt_set_r(4, A6, 16, false); }
+		else e_addi(jg[4], jg[4], bytes);
 		return;
 	}
 	if (jt_pop_call(to, bytes)) return;
@@ -5282,11 +5820,20 @@ static void jt_seg_load(int s, int v)
 {
 	if (jt_mode & JM_PROTECTED) {
 		if (v != A2) e_mv(A2, v);
+		u32 *hit = NULL;
+		if (jit_segc_on && s != SEG_SS && s != SEG_CS) {
+			// (where the block's mode depends on the base loaded, as jit_h_ldseg has it: 1 it must be 0, 2 CS's)
+			const int must = s == SEG_DS || s == SEG_ES ? ((jt_mode & JM_FLAT) ? 1 : 0) | ((jt_mode & JM_BASED) ? 2 : 0) : 0;
+			e_li(A1, SEG_SEL_OFF(s) | must);
+			e_call_near(jit_r_ldseg);
+			hit = e_branch(BEQ, A0, X0);
+		}
 		e_mv(A0, R_CPU);
 		e_li(A1, s | (jt_mode & (JM_FLAT | JM_BASED)) << 8);
 		e_call((const void *) jit_h_ldseg);
 		JStub *st = jt_stub(STUB_EXIT);
 		st->at = e_branch(BNE, A0, X0);
+		j_bind(hit, jp);
 		return;
 	}
 	jt_seg_load_rm(s, v);
@@ -5324,8 +5871,11 @@ static void jt_interp(const JIns *in)
 
 static void jt_check_bytes(const JIns *in, const u8 *code, bool first)
 {
-	e_li(T0, jt_cs_base + in->eip + jt_phys_off);
-	e_add(T0, T0, R_MEM);
+	int lo = jt_host_hi(T0, jt_cs_base + in->eip + jt_phys_off);
+	if (lo + 15 > 2047) {   // (an instruction has 15 bytes at most: the loads' offsets must stay in 12 bits)
+		e_addi(T0, T0, lo);
+		lo = 0;
+	}
 	JStub *st = jt_stub(first ? STUB_CHECK0 : STUB_EXIT);
 	st->eip = in->eip;
 	int k = in->op_dyn, nb = 0, len = in->imm_dyn ? in->imm_at : in->len;   // (a rewritten immediate may change;
@@ -5333,7 +5883,7 @@ static void jt_check_bytes(const JIns *in, const u8 *code, bool first)
 	while (k < len) {
 		int c = len - k >= 4 ? 4 : len - k >= 2 ? 2 : 1;
 		u32 v = code[k] | (c > 1 ? (u32) code[k + 1] << 8 : 0) | (c > 2 ? (u32) code[k + 2] << 16 | (u32) code[k + 3] << 24 : 0);
-		if (c == 4) e_lw(T1, T0, k); else if (c == 2) e_lhu(T1, T0, k); else e_lbu(T1, T0, k);
+		if (c == 4) e_lw(T1, T0, lo + k); else if (c == 2) e_lhu(T1, T0, lo + k); else e_lbu(T1, T0, lo + k);
 		e_li(T2, v);
 		u32 *br = e_branch(BNE, T1, T2);
 		if (nb == 0) st->at = br; else st->more[nb - 1] = br;
@@ -5377,12 +5927,11 @@ static void jt_ijc_exit(int csreg)
 static void jt_imm(const JIns *in, int d, u32 v)
 {
 	if (!in->imm_dyn) { e_li(d, v); return; }
-	e_li(d, jt_cs_base + in->eip + jt_phys_off + in->imm_at);
-	e_add(d, d, R_MEM);
-	if (in->imm_sz == 4) e_lw(d, d, 0);
-	else if (in->imm_sz == 2) e_lhu(d, d, 0);
-	else if (!in->two && in->op == 0x83) e_lb(d, d, 0);   // (sign-extended, as v)
-	else e_lbu(d, d, 0);
+	const int lo = jt_host_hi(d, jt_cs_base + in->eip + jt_phys_off + in->imm_at);
+	if (in->imm_sz == 4) e_lw(d, d, lo);
+	else if (in->imm_sz == 2) e_lhu(d, d, lo);
+	else if (!in->two && in->op == 0x83) e_lb(d, d, lo);   // (sign-extended, as v)
+	else e_lbu(d, d, lo);
 }
 
 static uword jt_target(const JIns *in, u32 disp)
@@ -7133,12 +7682,11 @@ static JIT_SMALL void jt_emit(const JIns *in)
 	// ---- the instructions that end a block
 	case K_JCC: {
 		u32 disp = in->two ? (in->opsz16 ? (u32) (s32) (s16) in->imm : in->imm) : (u32) (s32) (s8) in->imm;
-		jt_flags_store();
+		if (in->op_dyn || !jt_pf_late()) jt_flags_store();   // (else at each exit: jt_link_exit_fl)
 		u32 *other = NULL;
 		if (in->op_dyn) {   // the opcode as it is now: this Jcc (below), another one (after), else the interpreter
-			e_li(T0, jt_cs_base + in->eip + jt_phys_off);
-			e_add(T0, T0, R_MEM);
-			e_lbu(T1, T0, 0);
+			const int lo = jt_host_hi(T0, jt_cs_base + in->eip + jt_phys_off);
+			e_lbu(T1, T0, lo);
 			e_addi(T1, T1, -0x70);
 			e_li(T2, 16);
 			JStub *st = jt_stub(STUB_EXIT);
@@ -7148,9 +7696,9 @@ static JIT_SMALL void jt_emit(const JIns *in)
 			other = e_branch(BNE, T1, T2);
 		}
 		u32 *taken = jt_branch_cond(b & 15);
-		jt_link_exit(in->eip + in->len);
+		jt_link_exit_fl(in->eip + in->len);
 		j_bind(taken, jp);
-		jt_link_exit(jt_target(in, disp));
+		jt_link_exit_fl(jt_target(in, disp));
 		if (other) {
 			j_bind(other, jp);
 			e_mv(A1, T1);
@@ -7164,16 +7712,14 @@ static JIT_SMALL void jt_emit(const JIns *in)
 	}
 	case K_JMP: {
 		u32 disp = b == 0xeb ? (u32) (s32) (s8) in->imm : in->opsz16 ? (u32) (s32) (s16) in->imm : in->imm;
-		jt_flags_store();
-		jt_link_exit(jt_target(in, disp));
+		jt_link_exit_fl(jt_target(in, disp));
 		break;
 	}
 	case K_CALL: {
 		u32 disp = in->opsz16 ? (u32) (s32) (s16) in->imm : in->imm;
 		e_li(A0, in->eip + in->len);
 		jt_push(A0, bits / 8, bits / 8);
-		jt_flags_store();
-		jt_link_exit(jt_target(in, disp));
+		jt_link_exit_fl(jt_target(in, disp));
 		break;
 	}
 	case K_RET:
@@ -7465,7 +8011,7 @@ static JIT_SMALL void jt_emit(const JIns *in)
 		break;
 	case K_LOOP: {
 		u32 disp = (u32) (s32) (s8) in->imm;
-		jt_flags_store();
+		if (!jt_pf_late()) jt_flags_store();   // (else at each exit: jt_link_exit_fl)
 		if (b == 0xe3) {   // JCXZ
 			if (in->adsz16) jt_zext(T2, jg[1], 16);
 			else e_mv(T2, jg[1]);
@@ -7481,9 +8027,9 @@ static JIT_SMALL void jt_emit(const JIns *in)
 			}
 		}
 		u32 *taken = e_branch(BNE, T2, X0);
-		jt_link_exit(in->eip + in->len);
+		jt_link_exit_fl(in->eip + in->len);
 		j_bind(taken, jp);
-		jt_link_exit(jt_target(in, disp));
+		jt_link_exit_fl(jt_target(in, disp));
 		break;
 	}
 	case K_REPSTR:
@@ -7659,6 +8205,16 @@ static void jt_emit_stubs(void)
 			j_bind(e_jump(), st->resume);
 			break;
 		case STUB_WRITE: {   // t6 nonzero after: the write would overwrite translated code (jit_h_write)
+			if (st->vga) {   // (jt_store) not the VGA's one plane after all: plain RAM as any store, else on
+				e_srli(T1, T0, 12);
+				e_add(T1, T1, R_MAP);
+				e_lb(T1, T1, 0);
+				u32 *no = e_branch(BNE, T1, X0);
+				e_add(T1, T0, R_MEM);
+				e_sb(st->reg, T1, 0);
+				j_bind(e_jump(), st->resume);
+				j_bind(no, jp);
+			}
 			e_mv(T6, st->reg);
 			e_call_near(jit_vga_wr[st->redo][st->size == 1 ? 0 : st->size == 2 ? 1 : 2]);
 			u32 *code = st->redo ? e_branch(BNE, T6, X0) : NULL;
@@ -8389,6 +8945,8 @@ ordinary:
 }
 
 // Decode and translate the block at CS:eip (linear lin); NULL if not even its first instruction can be.
+#include "t386_jit_known.h"
+
 // (phys: the physical address of lin; with paging, JM_PAGED, the block stays within that page)
 static JitBlock *jit_translate_n(CPUI386 *cpu, uword eip, uword lin, u8 mode, int max_ins, uword phys);
 // A block too long for its branches to reach the x87 helpers' calls after it (STUB_FCALL) is made again with the
@@ -8430,6 +8988,8 @@ static JitBlock *jit_revive(CPUI386 *cpu, uword lin, u8 mode, uword phys)
 			t386_jit_sync(b->code, 8);
 			JIT_SUM_OF(b->code);
 			b->guarded = 0;
+			for (JitLink *l = b->links; b->dead_in && l; l = l->next)   // (as before jit_invalidate)
+				if (l->store) jit_link_skip(l, b->code, false);
 		}
 		if (checked) {   // (as jit_translate_n: in the table only)
 			unsigned h = jit_hash_of(b->lin);
@@ -8447,6 +9007,7 @@ static JitBlock *jit_revive(CPUI386 *cpu, uword lin, u8 mode, uword phys)
 
 static JitBlock *jit_translate(CPUI386 *cpu, uword eip, uword lin, u8 mode, int max_ins, uword phys)
 {
+	if (d32_maybe(cpu, eip)) return NULL;   // (a loader's start stays the dispatcher's to see: t386_d32.h)
 	JitBlock *r = jit_revive(cpu, lin, mode, phys);
 	if (r) return r;
 	JitBlock *b = jit_translate_n(cpu, eip, lin, mode, max_ins, phys);
@@ -8537,11 +9098,11 @@ static JIT_SMALL JitBlock *jit_translate_n(CPUI386 *cpu, uword eip, uword lin, u
 		in->ends = ends;
 		// (with paging, any access may fault; without, a write may find translated code there: jit_h_write; and
 		// without memory, DIV may fault, and MOV to a segment register in protected mode)
-		// (jit_flrelax: with paging, a read as without it; 2: nor a plain store)
+		// (jit_flrelax: with paging, a read as without it; 2: nor a plain store; 3: nor one without paging)
 		const bool wr = jt_segs_used(in) && !jt_reads_only(in);
 		const bool plain = in->kind == K_MOV || in->kind == K_PUSH || in->kind == K_POP;
 		in->may_exit = jt_rmw_ins(in) || checked || (paged && !jit_flrelax) || in->op_dyn ||
-			       (wr && !(paged && jit_flrelax == 2 && plain)) ||
+			       (wr && !(plain && (paged ? jit_flrelax >= 2 : jit_flrelax >= 3))) ||
 			       (in->kind == K_MULDIV && in->reg >= 6) || in->kind == K_FPU || in->kind == K_FWAIT ||
 			       (in->kind == K_MOVSEG && in->op == 0x8e && (mode & JM_PROTECTED));
 		// two after an STI: the block may leave before it, for an interrupt (the flags must be there)
@@ -8574,6 +9135,8 @@ static JIT_SMALL JitBlock *jit_translate_n(CPUI386 *cpu, uword eip, uword lin, u
 		if (jt_ins[i].fl == FL_READ || jt_ins[i].may_exit) live = true;
 		segs = (segs & ~jt_seg_loaded(&jt_ins[i])) | jt_segs_used(&jt_ins[i]);
 	}
+	// (a self-checking block's first instructions may be others when it is entered: it leaves for the interpreter)
+	const bool dead_in = !live && !checked && jit_flrelax >= 4;
 	// pass 3: emit
 	if (!jt_stubs && !(jt_stubs = (JStub *) t386_jit_alloc(sizeof(JStub) * JIT_MAX_STUBS))) return NULL;
 	if (jit_nblocks == jit_max_blocks || jit_cache_end - jit_cache_free < 4096 + (JIT_RT_MAX + JIT_X87_POOL) / 4) jit_flush();
@@ -8615,6 +9178,46 @@ static JIT_SMALL JitBlock *jit_translate_n(CPUI386 *cpu, uword eip, uword lin, u
 		e_lbu(T0, R_CPU, JIT_NS_OFF);
 		e_andi(T0, T0, nsegs);
 		st->more[0] = e_branch(BNE, T0, X0);
+	}
+	// a known loop (t386_jit_known.h): its routine does every pass but the last, where one plane of the VGA is
+	// written and three passes or more are left (a0: the instructions that made); then the block's own code
+	const JKnown *kn = !paged && (mode & JM_FLAT) && !(mode & JM_CODE16) && !checked ?
+			   jk_find((const u8 *) cpu->phys_mem + phys, bytes, n) : NULL;
+	// (the counter's address is used as it is now: a block whose address operands are rewritten gets no call)
+	for (int i = 0; kn && i < n; i++)
+		if (jt_ins[i].op_dyn || (jt_ins[i].disp_dyn && kn->pre == JK_PRE_COUNT) || jt_ins[i].kind == K_INTERP) kn = NULL;
+	// (nor one with a rewritten operand where the loop's pattern has fixed bytes: a write there no longer ends the
+	// block, and the routine takes those bytes for what the pattern says: SHL ECX,16 made SHL ECX,8)
+	for (int i = 0; kn && i < ndyn; i++)
+		for (int k = 0; kn && k < (dyn[i] & 7); k++)
+			if (kn->mask[(dyn[i] >> 3) + k]) kn = NULL;
+	if (kn) {
+		const u32 ca = kn->pre == JK_PRE_COUNT ? jk_r32((const u8 *) cpu->phys_mem + phys + kn->cnt_at) : 0;
+		const u32 pa = (u32) (uintptr_t) &t386_vga_fw.in_plane1, fn = (u32) (uintptr_t) kn->run;
+		const s32 plo = (s32) (pa << 20) >> 20, flo = (s32) (fn << 20) >> 20;
+		if (!(ca & 3) && ca <= (u32) cpu->phys_mem_size - 4) {
+			u32 *no1 = NULL, *no2;
+			if (kn->pre == JK_PRE_COUNT) {
+				e_lui(T6, pa - (u32) plo);
+				e_lw(T6, T6, plo);
+				no1 = e_branch(BEQ, T6, X0);
+				e_li(T0, ca);
+				e_add(T0, T0, R_MEM);
+				e_lw(T0, T0, 0);
+				e_sltiu(T0, T0, 3);
+				no2 = e_branch(BNE, T0, X0);
+			} else {   // JK_PRE_EDI320: not with EDI in the last 640 below 0 (one or two passes left)
+				e_sltiu(T0, jg[7], -2 * 320);
+				no2 = e_branch(BEQ, T0, X0);
+			}
+			e_li(A1, phys);
+			e_lui(T6, fn - (u32) flo);
+			e_addi(T6, T6, flo);
+			e_call_near(jit_r_callc);
+			e_sub(R_BUDGET, R_BUDGET, A0);
+			j_bind(no1, jp);
+			j_bind(no2, jp);
+		}
 	}
 	e_addi(R_BUDGET, R_BUDGET, -n);
 	jt_refund = n;   // (none of it done, if it leaves at once)
@@ -8659,10 +9262,7 @@ static JIT_SMALL JitBlock *jit_translate_n(CPUI386 *cpu, uword eip, uword lin, u
 		}
 	}
 	// on to the next instructions, unless the last one left the block itself (an interpreted one may not)
-	if (!jt_ins[n - 1].ends || jt_ins[n - 1].kind == K_INTERP) {
-		jt_flags_store();
-		jt_link_exit(cur);
-	}
+	if (!jt_ins[n - 1].ends || jt_ins[n - 1].kind == K_INTERP) jt_link_exit_fl(cur);
 	jt_refund = 0;
 #ifdef T386_JIT_SIZES
 	jsz_pro[0] += 0;   // (prologue and the fall-through exit: the rest of the block's words, below)
@@ -8699,6 +9299,7 @@ static JIT_SMALL JitBlock *jit_translate_n(CPUI386 *cpu, uword eip, uword lin, u
 	jit_grp_hold = false;
 	b->crossing = crossing && (bytes + (lin & 0xfff) > 0x1000);
 	b->idle = !checked && jt_idle_block(jt_ins, n, eip);
+	b->dead_in = dead_in;
 	b->code = code;
 #if defined(T386_JIT_SIZES) && !defined(ESP_PLATFORM)   // (some blocks' code, to look at: riscv32 objdump -b binary -m riscv:rv32 -D)
 	{
@@ -8904,23 +9505,23 @@ void t386_jit_report(char *buf, int len)
 	snprintf(buf, len, "jit %s: %ld blocks entered, %ld translated (%ld of them revived; %d now, %u KB of code; room for "
 		 "%d, %u KB), %ld "
 		 "invalidated, %u cache "
-		 "emptyings, %ld links, %ld instructions to the interpreter between blocks, %.1f instructions per block, "
+		 "emptyings, %ld links (%ld of them past the flags' store), %ld stores made for the VGA's one plane, %ld instructions to the interpreter between blocks, %.1f instructions per block, "
 		 "%.0f bytes of code per instruction (%.1f%% saved by 16-bit pairs); exits: %ld jump, %ld link, %ld interp, %ld budget, %ld stop; "
-		 "%ld runs of self-modifying code (the last at %08x); %u TLB flushes, %u INVLPGs (%u took everything), after them %ld jump cache entries kept and %ld not, %ld entries from other pages kept and %ld not; interpreted instructions left blocks "
-		 "%ld times for another mode, %ld for SS or a null segment, %ld by jumps; %ld blocks used a null segment (interpreted); protected mode: %ld segment loads, far %ld "
-		 "CALL %ld JMP %ld RETF %ld IRET %ld INT; %ld x87 instructions; %ld block lookups (%ld found), %.1f blocks looked at each; "
+		 "%ld runs of self-modifying code (the last at %08x); %u TLB flushes (%u entries kept over them, %u of those without a walk, %u not), %u INVLPGs (%u took everything), after them %ld jump cache entries kept and %ld not, %ld entries from other pages kept and %ld not; interpreted instructions left blocks "
+		 "%ld times for another mode, %ld for SS or a null segment, %ld by jumps; %ld blocks used a null segment (interpreted); protected mode: %ld segment loads (%ld from the descriptor cache, %ld entries filled), far %ld "
+		 "CALL %ld JMP %ld RETF %ld IRET %ld INT (%ld far CALLs and RETFs done in place, %ld not); %ld x87 instructions; %ld block lookups (%ld found), %.1f blocks looked at each; "
 		 "x87 runs made %ld, their registers written back before their ends %u times",
 		 t386_jit_enabled ? "on" : "off",
 		 jit_stat_blocks, jit_stat_translated, jit_stat_revived, jit_nblocks,
 		 jit_cache ? (unsigned) ((jit_cache_free - jit_cache) * 4 / 1024) : 0, jit_max_blocks,
 		 (unsigned) (jit_cache_size / 1024), jit_stat_invalidated,
-		 jit_generation, jit_stat_links, jit_stat_interp, made ? (double) jit_stat_ins / made : 0.0,
+		 jit_generation, jit_stat_links, jit_stat_skips, jit_stat_vgain, jit_stat_interp, made ? (double) jit_stat_ins / made : 0.0,
 		 jit_stat_ins ? (double) jit_stat_bytes / jit_stat_ins : 0.0,
-		 jit_stat_bytes ? 400.0 * jit_stat_pairs / (jit_stat_bytes + 4.0 * jit_stat_pairs) : 0.0, jit_stat_exit[0], jit_stat_exit[1],
-		 jit_stat_exit[2], jit_stat_exit[3], jit_stat_exit[4], jit_stat_volatile, jit_last_volatile, ftlb_flushes, ftlb_invlpgs, ftlb_invlpg_all,
+		 jit_stat_bytes ? 400.0 * jit_stat_pairs / (jit_stat_bytes + 4.0 * jit_stat_pairs) : 0.0, jit_stat_exit[0], jit_stat_exit[1] + jit_stat_exit[EXIT_LINKF],
+		 jit_stat_exit[2], jit_stat_exit[3], jit_stat_exit[4], jit_stat_volatile, jit_last_volatile, ftlb_flushes, ftlb_kept + ftlb_kept_fast, ftlb_kept_fast, ftlb_dropped, ftlb_invlpgs, ftlb_invlpg_all,
 		 jit_stat_reval[0], jit_stat_reval[1], jit_stat_reval[2], jit_stat_reval[3],
-		 jit_stat_ileave[0], jit_stat_ileave[1], jit_stat_ileave[2], jit_stat_nulled, jit_stat_pm[0], jit_stat_pm[1], jit_stat_pm[2],
-		 jit_stat_pm[3], jit_stat_pm[4], jit_stat_pm[5], jit_stat_fpu, jit_stat_finds, jit_stat_found,
+		 jit_stat_ileave[0], jit_stat_ileave[1], jit_stat_ileave[2], jit_stat_nulled, jit_stat_pm[0] + jit_stat_segc[1], jit_stat_segc[1], jit_stat_segc[0], jit_stat_pm[1], jit_stat_pm[2],
+		 jit_stat_pm[3], jit_stat_pm[4], jit_stat_pm[5], jit_stat_farfast[0], jit_stat_farfast[1], jit_stat_fpu, jit_stat_finds, jit_stat_found,
 		 jit_stat_finds ? (double) jit_stat_probes / jit_stat_finds : 0.0, jit_stat_x87runs, (unsigned) t386_jit_x87_wbs);
 	const int at = (int) strlen(buf);
 	if (at < len)
@@ -8982,6 +9583,7 @@ u32 *t386_jit_h_ijc(uword lin, uword eip, uword key, uword mode)
 		}
 		e->mode = mode;
 		jit_ijc_paged = true;
+		jit_ijc_note(set);
 		jit_lin_code_set(lin, lin);
 		jit_stat_reval[0]++;
 		return e->code;
@@ -9145,18 +9747,33 @@ static bool jit_exec_in(CPUI386 *cpu, int stepcount)
 #endif
 	if (!t386_jit_enabled || (!jit_ready && !jit_init(cpu))) return fast_exec(cpu, stepcount);
 	if (jit_tlb_inline != t386_jit_tlb_inline || jit_ctagw != t386_jit_ctagw || jit_x87fast_on != t386_jit_x87fast ||
-	    jit_flrelax != t386_jit_flrelax || jit_grp != t386_jit_grp || jit_rvc != t386_jit_rvc ||
-	    jit_reval != (t386_jit_reval && jit_ijc_phys) || jit_dir_was != t386_dir) {
+	    jit_flrelax != t386_jit_flrelax || jit_grp != t386_jit_grp || jit_grpu != t386_jit_grpu || jit_segc_on != t386_jit_segc || jit_rvc != t386_jit_rvc ||
+	    jit_live != t386_jit_live || jit_mem_at != (u8 *) cpu->phys_mem || jit_vgain != t386_jit_vgain ||
+	    jit_known != t386_jit_known || jit_ijc_bits != t386_jit_ijc_bits ||
+	    jit_reval != (t386_jit_reval && jit_ijc_phys) || jit_dir_was != t386_dir || jit_d32_was != t386_d32_mode) {
 		if (jit_dir_was != t386_dir) {   // (serial "jit dir": the regions dropped or looked for, the blocks made again)
 			jit_dir_was = t386_dir;
 			ftlb_dir_check(cpu);
 			ftlb_dir_wait = FTLB_DIR_EVERY;
 			ftlb_dir_at = cpu->cycle - FTLB_DIR_EVERY;
 		}
+		jit_d32_was = t386_d32_mode;   // (serial "d32": a loader's start translated while it was off goes)
 		jit_reval = t386_jit_reval && jit_ijc_phys;
 		jit_flrelax = t386_jit_flrelax;
 		jit_grp = t386_jit_grp;
+		jit_grpu = t386_jit_grpu;
+		jit_segc_on = t386_jit_segc;
 		jit_rvc = t386_jit_rvc;
+		jit_live = t386_jit_live;
+		jit_vgain = t386_jit_vgain;
+		jit_known = t386_jit_known;
+		if (t386_jit_ijc_bits < 9 || t386_jit_ijc_bits > JIT_IJC_BITS) t386_jit_ijc_bits = JIT_IJC_BITS;
+		if (jit_ijc_bits != t386_jit_ijc_bits) {
+			jit_ijc_bits = t386_jit_ijc_bits;
+			memset(jit_ijc, 0xff, sizeof(*jit_ijc) * 2 * JIT_IJC);
+			jit_ijc_nlive = 0;
+		}
+		jit_mem_at = (u8 *) cpu->phys_mem;
 		jit_tlb_inline = t386_jit_tlb_inline;   // (serial "jit tlbinline", "jit ctagw", "jit x87fast": made again)
 		jit_ctagw = t386_jit_ctagw;
 		jit_x87fast_on = t386_jit_x87fast;
@@ -9202,6 +9819,7 @@ static bool jit_exec_in(CPUI386 *cpu, int stepcount)
 				jit_invalidate(b);
 				b = NULL;
 			}
+			if (!b && d32_maybe(cpu, eip) && d32_swap(cpu, eip)) continue;   // (a program's start: t386_d32.h)
 			if (!b && !jit_warm(phys, true)) cold = true;
 			else if (!b) {
 				b = jit_translate(cpu, eip, lin, mode, JIT_MAX_INS, phys);
@@ -9220,7 +9838,7 @@ static bool jit_exec_in(CPUI386 *cpu, int stepcount)
 				if (jit_ijc_phys) jit_ijc_phys[set + 1] = jit_ijc_phys[set];
 			}
 			if (jit_ijc_phys) jit_ijc_phys[set] = b->crossing ? (uword) -1 : phys;
-			if (mode & JM_PAGED) jit_ijc_paged = true;
+			if (mode & JM_PAGED) jit_ijc_paged = true, jit_ijc_note(set);
 			ij[0].lin = lin;
 			ij[0].cs_base = mode & JM_PAGED ? cs_base ^ (uword) (uintptr_t) ftlb : cs_base;
 			ij[0].mode = mode;
@@ -9269,7 +9887,7 @@ static bool jit_exec_in(CPUI386 *cpu, int stepcount)
 				}
 				break;
 			}
-			case EXIT_LINK: {   // (a far JMP or CALL leaves with another CS)
+			case EXIT_LINK: case EXIT_LINKF: {   // (a far JMP or CALL leaves with another CS)
 				unsigned gen = jit_generation;
 				cs_base = cpu->seg[SEG_CS].base;
 				mode = jit_mode_of(cpu);
@@ -9297,9 +9915,15 @@ static bool jit_exec_in(CPUI386 *cpu, int stepcount)
 					if (l == jit_link_free) jit_link_free = l->next;
 					l->slot = jit_link_slot;
 					l->rt = jit_link_slot + rv_jal_off(jit_link_slot[0]) / 4;
+					l->store = reason == EXIT_LINKF ? jit_link_slot[-1] : 0;
 					l->next = t->links;
 					t->links = l;
-					jit_patch_jump(jit_link_slot, dest);
+					if (l->store && t->dead_in && dest == t->code) {   // (not by its other entry, which may leave)
+						jit_link_skip(l, dest, true);
+						jit_stat_skips++;
+					} else {
+						jit_patch_jump(jit_link_slot, dest);
+					}
 					jit_stat_links++;
 				}
 				break;

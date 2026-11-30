@@ -1,0 +1,67 @@
+The VGA BIOS at C0000 is read-only after it is loaded, as a PC's ROM (or its shadow RAM, write-protected
+after start-up) is: writes there are dropped, but those of its own code (CS at C000), which keeps variables
+there from its start-up. A display driver of a big protected-mode system clears 64 KB from B8000 when it
+leaves its mode, over the first 32 KB of the VGA BIOS; the system then crashed in the next VGA BIOS call (at its
+shutdown).
+
+--- a/i386.c
++++ b/i386.c
+@@ -771,6 +771,15 @@
+ 	return (addr >= 0xa0000 && addr < 0xc0000) || addr >= 0xe0000000;
+ }
+ 
++/* The VGA BIOS at C0000 can't be written, as a PC's can't (ROM, or shadow RAM made read-only after start-up):
++   pc.c sets its size. Its own code (CS at C000) still writes it: SeaVGABIOS keeps variables there from its
++   start-up. (A display driver seen clears B8000 on for 64 KB when it leaves its mode, into C0000.) */
++uword cpu_rom_wp_len;
++static inline bool rom_wp(CPUI386 *cpu, uword addr)
++{
++	return unlikely(addr - 0xc0000 < cpu_rom_wp_len) && cpu->seg[SEG_CS].base != 0xc0000;
++}
++
+ static u8 IRAM_ATTR load8(CPUI386 *cpu, OptAddr *res)
+ {
+ 	uword addr = res->addr1;
+@@ -857,7 +866,7 @@
+ 		cpu->cb.iomem_write8(cpu->cb.iomem, addr, val);
+ 		return;
+ 	}
+-	if (unlikely(addr >= cpu->phys_mem_size)) {
++	if (unlikely(addr >= cpu->phys_mem_size) || rom_wp(cpu, addr)) {
+ 		return;
+ 	}
+ 	T386_RAM_WRITE(cpu, addr, 1);
+@@ -874,7 +883,7 @@
+ 		cpu->cb.iomem_write16(cpu->cb.iomem, res->addr1, val);
+ 		return;
+ 	}
+-	if (unlikely(res->addr1 >= cpu->phys_mem_size)) {
++	if (unlikely(res->addr1 >= cpu->phys_mem_size) || rom_wp(cpu, res->addr1)) {
+ 		return;
+ 	}
+ 	if (likely(res->res == ADDR_OK1)) {
+@@ -898,7 +907,7 @@
+ 		cpu->cb.iomem_write32(cpu->cb.iomem, res->addr1, val);
+ 		return;
+ 	}
+-	if (unlikely(res->addr1 >= cpu->phys_mem_size)) {
++	if (unlikely(res->addr1 >= cpu->phys_mem_size) || rom_wp(cpu, res->addr1)) {
+ 		return;
+ 	}
+ 	if (likely(res->res == ADDR_OK1)) {
+--- a/pc.c
++++ b/pc.c
+@@ -955,8 +955,11 @@
+ {
+ 	if (pc->bios && pc->bios[0])
+ 		load_rom(pc->phys_mem, pc->bios, 0x100000, 1);
+-	if (pc->vga_bios && pc->vga_bios[0])
+-		load_rom(pc->phys_mem, pc->vga_bios, 0xc0000, 0);
++	if (pc->vga_bios && pc->vga_bios[0]) {
++		extern uword cpu_rom_wp_len;   /* (i386.c: read-only from now on) */
++		int n = load_rom(pc->phys_mem, pc->vga_bios, 0xc0000, 0);
++		cpu_rom_wp_len = n > 0 && n <= 0x20000 ? n : 0;
++	}
+ 	if (pc->kernel && pc->kernel[0]) {
+ 		int start_addr = 0x10000;
+ 		int cmdline_addr = 0xf800;

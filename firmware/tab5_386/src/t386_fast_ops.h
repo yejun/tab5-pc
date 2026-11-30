@@ -489,6 +489,10 @@ FL(op_leave): {
 	NEXT; }
 
 	// far jumps, calls and returns, INT and IRET: in real mode (the rest goes through descriptors: tiny386)
+	// (D32_ARRIVE: at the start of a program whose extender is swapped, t386_d32.h: the run ends, at the new one's)
+#define D32_ARRIVE do { \
+		if (unlikely(d32_maybe(cpu, eip)) && d32_swap(cpu, eip)) { goto out_ip; } \
+	} while (0)
 #define LOAD_CS(sel) do { \
 		cpu->seg[SEG_CS].sel = (sel); \
 		cpu->seg[SEG_CS].base = (uword) (sel) << 4; \
@@ -504,6 +508,7 @@ FL(op_jmpf): {
 	if (PROTECTED) { pc += 2; PM_FAR(pmcall(cpu, opsz16, off, sel, true)); }
 	LOAD_CS(sel);
 	eip = off;
+	D32_ARRIVE;
 	RELOAD; }
 FL(op_callf): {
 	uword off;
@@ -511,7 +516,7 @@ FL(op_callf): {
 	u16 sel = *(u16a *) pc; pc += 2;
 	if (PROTECTED) PM_FAR(pmcall(cpu, opsz16, off, sel, false));
 	if (opsz16) {
-		u8 *s; STACK_PTR(s, -4, 4, 1);
+		u8 *s; STACK_FRAME(s, -4, 1);
 		SP_ADD(-4);
 		fs16(s + 2, cpu->seg[SEG_CS].sel);
 		fs16(s, EIP_OF(pc));
@@ -523,13 +528,14 @@ FL(op_callf): {
 	}
 	LOAD_CS(sel);
 	eip = off;
+	D32_ARRIVE;
 	RELOAD; }
 FL(op_retf): {
 	uword n = 0;
 	if (pc[-1] == 0xca) { n = *(u16a *) pc; pc += 2; }
 	if (PROTECTED) PM_FAR(pmret(cpu, opsz16, n, false));
 	if (opsz16) {
-		u8 *s; STACK_PTR(s, 0, 4, 0);
+		u8 *s; STACK_FRAME(s, 0, 0);
 		eip = fm16(s);
 		u16 sel = fm16(s + 2);
 		LOAD_CS(sel);
@@ -541,6 +547,7 @@ FL(op_retf): {
 		LOAD_CS(sel);
 		SP_ADD(8 + n);
 	}
+	D32_ARRIVE;
 	RELOAD; }
 FL(op_int): {   // INT n in real mode: push FLAGS, CS, IP; CS:IP from the vector table
 	if (PMODE) goto slow;
@@ -580,6 +587,7 @@ FL(op_iret): {   // in protected mode by tiny386's pmret; in real mode, 16-bit
 		cpu->next_ip = eip;
 		goto out_ip;
 	}
+	D32_ARRIVE;
 	RELOAD; }
 
 	// groups
@@ -758,7 +766,7 @@ FL(op_grp5): { u8 m = *pc++; int op = (m >> 3) & 7, rm = m & 7;
 		if (PROTECTED) PM_FAR(pmcall(cpu, opsz16, off, sel, op == 5));
 		if (op == 3) {
 			if (opsz16) {
-				u8 *s; STACK_PTR(s, -4, 4, 1);
+				u8 *s; STACK_FRAME(s, -4, 1);
 				SP_ADD(-4);
 				fs16(s + 2, cpu->seg[SEG_CS].sel);
 				fs16(s, EIP_OF(pc));

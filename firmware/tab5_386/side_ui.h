@@ -9,7 +9,8 @@
 //   pause     a tap: paused (the picture dimmed and still, no sound), a tap again: on
 //   setup     a tap: the settings panel
 //   lights    power (green on, amber paused, dim green off), disk (amber: the PC's disk used lately; dim when not),
-//             the battery (grey; red at 15% or less)
+//             cpu (a bar of 10: the share of core 1's time the PC kept it busy, not halted, over the last quarter of a
+//             second: g_busy_cyc), the battery (grey; red at 15% or less)
 //   CD tray   on the right, below the lights: the CD-ROM drive (cd_drive.h), its disc's name; a tap opens the dialog
 //             choosing another (an .iso at the card's root) or none (settings_ui.h's MODAL_CD)
 //   camera    on the right, below the CD tray: a retro camera in a window; a tap saves the PC's picture in
@@ -43,6 +44,10 @@ static int well_h() { return g_side_holi ? 132 : 140; }
 static int well_dy() { return (well_h() - 140) / 2; }
 static int well_y(int i) { return sb_y(i) - well_h() / 2; }
 static constexpr int TRAY_X = WELL_X, TRAY_W = WELL_W;   // the CD tray: the second window (well_y(1)), the camera the third
+// the lights' window: POWER and DISK (their tops), the CPU bar's row; its 10 segments (x, width, gap)
+static constexpr int LIGHT_POWER_Y = 27, LIGHT_DISK_Y = 63, LIGHT_CPU_Y = 99, CPU_SEGS = 10, CPU_SEG_X = 56,
+                     CPU_SEG_W = 4, CPU_SEG_GAP = 2;
+static constexpr int64_t SIDE_CPU_MS = 250;   // the CPU bar: measured over this long
 
 // the case: dark grey, a dark seam toward the picture (a light one there met the picture's text); keys raised on it (a light top edge, a shadow), lights in
 // recessed windows. Flat colours that RGB565 holds exactly (green steps twice as fine as red and blue: in between,
@@ -50,13 +55,14 @@ static constexpr int TRAY_X = WELL_X, TRAY_W = WELL_W;   // the CD tray: the sec
 static constexpr uint32_t K_CASE = 0x202428, K_EDGE = 0x080C10, K_KEY = 0x383C40, K_KEY_RIM = 0x181C20,
                           K_KEY_LIGHT = 0x404448, K_KEY_DOWN = 0x282C30, K_INK = 0xDDE2E8, K_LABEL = 0x9AA2AC,
                           K_INK_OFF = 0x575D66, K_WELL = 0x101418, K_WELL_RIM = 0x303438, K_GREEN = 0x3DDC84,
-                          K_AMBER = 0xFFB300, K_RED = 0xF0524F;
+                          K_AMBER = 0xFFB300, K_RED = 0xF0524F, K_SEG_OFF = 0x262B30;
 
 struct SideState {   // what is shown
   bool pressed[SB_N], enabled[SB_N], paused, off;
   int ring[SB_N];    // a hold's progress, percent
   int power;         // the power light: 0 off, 1 on, 2 paused
   bool disk;
+  int cpu;           // the CPU bar's segments lit, 0 .. CPU_SEGS
   int batt_state, batt_level;   // BatteryPresence state, the level
   bool batt_charging;
   uint32_t cd_seq;   // the disc (g_cd_seq)
@@ -68,7 +74,7 @@ static SideState g_side_shown;
 static bool g_side_made = false, g_side_fresh = true;   // fresh: every part set again (just made)
 static lv_display_t* g_side_disp[2];
 static lv_obj_t *g_sb_key[SB_N], *g_sb_icon[SB_N], *g_sb_text[SB_N], *g_sb_ring[SB_N];
-static lv_obj_t *g_sl_power, *g_sl_disk, *g_sl_batt_icon, *g_sl_batt_text;
+static lv_obj_t *g_sl_power, *g_sl_disk, *g_sl_batt_icon, *g_sl_batt_text, *g_sl_cpu[CPU_SEGS];
 static lv_obj_t *g_cd_drawer, *g_cd_label, *g_cd_name;
 static lv_obj_t *g_cam, *g_cam_flash, *g_cam_light;   // the camera (all of it), its flash's window, its light
 static int g_side_pressed = -1;    // the button under the finger (SB_N: anywhere, with the side panels off)
@@ -302,8 +308,18 @@ static void side_build() {
       for (int i = 0; i < SB_N; ++i) side_key(scr, i);
     } else {
       lv_obj_t* w = side_well(scr, WELL_X, well_y(0), WELL_W, well_h());
-      g_sl_power = side_led(w, 18, 37 + well_dy(), "POWER");
-      g_sl_disk = side_led(w, 18, 83 + well_dy(), "DISK");
+      g_sl_power = side_led(w, 18, LIGHT_POWER_Y + well_dy(), "POWER");
+      g_sl_disk = side_led(w, 18, LIGHT_DISK_Y + well_dy(), "DISK");
+      lv_obj_t* cl = side_text(w, &lv_font_montserrat_14, K_LABEL, 1);
+      lv_label_set_text(cl, "CPU");
+      lv_obj_set_pos(cl, 18, LIGHT_CPU_Y + 1 + well_dy());
+      for (int i = 0; i < CPU_SEGS; ++i) {
+        lv_obj_t* g = g_sl_cpu[i] = side_box(w, CPU_SEG_X + i * (CPU_SEG_W + CPU_SEG_GAP), LIGHT_CPU_Y + 2 + well_dy(),
+                                             CPU_SEG_W, 14);
+        lv_obj_set_style_radius(g, 1, 0);
+        lv_obj_set_style_bg_opa(g, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(g, lv_color_hex(K_SEG_OFF), 0);
+      }
       side_tray(scr);
       side_camera(scr);
       lv_obj_t* bw = side_well(scr, WELL_X, well_y(3), WELL_W, well_h());
@@ -318,7 +334,10 @@ static void side_build() {
         lv_obj_t* im = lv_image_create(scr);
         lv_obj_remove_style_all(im);
         lv_image_set_src(im, h.img);
-        lv_obj_set_pos(im, h.x, h.y);
+        int y = h.y;   // (the baubles' caps over POWER and DISK: 15 px above them, wherever they are)
+        if (h.img == &holi_img9 || h.img == &holi_img10)
+          y = well_y(0) + well_dy() + (h.img == &holi_img9 ? LIGHT_POWER_Y : LIGHT_DISK_Y) - 15;
+        lv_obj_set_pos(im, h.x, y);
         lv_obj_remove_flag(im, LV_OBJ_FLAG_CLICKABLE);
       }
   }
@@ -377,6 +396,18 @@ static SideState side_wanted(int64_t now) {
     g_side_disk_until = now + SIDE_DISK_MS;
   }
   s.disk = on && now < g_side_disk_until;
+  static int64_t cpu_at = 0;   // the CPU bar: core 1's busy cycles (360 a microsecond) against the time gone by
+  static uint32_t cpu_cyc = 0;
+  static int cpu_segs = 0;
+  if (now - cpu_at >= SIDE_CPU_MS) {
+    const uint32_t c = g_busy_cyc;
+    if (now - cpu_at < 5000) {   // (else not measured for long, the settings panel open: the counter may have wrapped)
+      const double busy = (c - cpu_cyc) / ((now - cpu_at) * 360e3);
+      cpu_segs = min(CPU_SEGS, (int)(busy * CPU_SEGS + 0.5));
+    }
+    cpu_at = now, cpu_cyc = c;
+  }
+  s.cpu = on && !g_user_pause ? cpu_segs : 0;
   s.batt_state = g_batt.presence.state;
   s.batt_level = g_batt.level;
   s.batt_charging = g_batt.charging;
@@ -427,6 +458,11 @@ static int side_show(const SideState& s) {
   if (all || s.power != was.power || s.disk != was.disk) changed |= 2;
   if (all || s.power != was.power) side_light(g_sl_power, s.power == 2 ? K_AMBER : K_GREEN, s.power != 0);
   if (all || s.disk != was.disk) side_light(g_sl_disk, K_AMBER, s.disk);
+  if (all || s.cpu != was.cpu) {
+    changed |= 2;
+    for (int i = 0; i < CPU_SEGS; ++i)   // (green, the top three amber, as a meter's)
+      lv_obj_set_style_bg_color(g_sl_cpu[i], lv_color_hex(i >= s.cpu ? K_SEG_OFF : i < 7 ? K_GREEN : K_AMBER), 0);
+  }
   if (all || s.batt_state != was.batt_state || s.batt_level != was.batt_level || s.batt_charging != was.batt_charging) {
     changed |= 2;
     char text[16];

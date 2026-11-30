@@ -1,0 +1,17 @@
+Every start waited 2.5 s at SeaBIOS's "Press ESC for boot menu." Nothing here needs the menu: the BIOS tries
+the floppy, the disk and the CD in turn, and a disk without files passes the start on to the CD by its own
+boot code (tools/mbr). The menu (and its splash picture code) is now left out of the BIOS.
+(vendor/bios.bin is built with it: tools/build_seabios.sh.)
+
+--- a/seabios/config
++++ b/seabios/config
+@@ -13,8 +13,7 @@
+ # CONFIG_XEN is not set
+ CONFIG_THREADS=y
+ CONFIG_RELOCATE_INIT=y
+-CONFIG_BOOTMENU=y
+-CONFIG_BOOTSPLASH=y
++# CONFIG_BOOTMENU is not set
+ CONFIG_BOOTORDER=y
+ CONFIG_HOST_BIOS_GEOMETRY=y
+ CONFIG_ENTRY_EXTRASTACK=y

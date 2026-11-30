@@ -1,5 +1,7 @@
 // Tab5 additions to tiny386's vga.c, with access to the VGA's internals: included after it (t386_vga.c).
 #include "t386_vga_native.h"
+#include "t386_vga_fw.h"
+#include "t386_cirrus.h"   // (ini vga = cirrus: the Cirrus card's extensions)
 
 // A fingerprint of everything that decides the picture (registers, palette, the video memory on show, and the text cursor's blink phase), so the screen is redrawn
 // only when it changed.
@@ -28,6 +30,10 @@ uint32_t t386_vga_frame_hash(VGAState* s) {
     h = t386_mix(h, s->vbe_regs, sizeof(s->vbe_regs));
     h = t386_mix(h, &s->vbe_start_addr, sizeof(s->vbe_start_addr));
     h = t386_mix(h, &s->vbe_line_offset, sizeof(s->vbe_line_offset));
+    if (t386_cl) {
+        h = t386_mix(h, t386_cl->vga.sr, 0x20);
+        h = t386_mix(h, s->cr + 0x19, 5);
+    }
     const bool text = !(s->gr[0x06] & 1);
     // The text cursor blinks at a real VGA's rate (on 16 frames, off 16), not tiny386's twice as fast: half the
     // redraws at a DOS prompt. Its phase is set here and tiny386's own blink timer kept from firing.
@@ -206,11 +212,17 @@ static uint32_t nat_mix_line(const uint8_t* p, uint32_t n) {
     return t386_mix(a, lanes, sizeof(lanes));
 }
 
-// A VBE mode (8, 15, 16, 24 or 32 bits a pixel) as t386_vga_render_native draws the VGA's: a line of it from the
-// palette, or its RGB, as vga_graphic_refresh's 16-bit conversions do
-static bool nat_vbe(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int max_h, bool force, T386Native* out) {
-    const int bpp = s->vbe_regs[VBE_DISPI_INDEX_BPP];
-    const int w = s->vbe_regs[VBE_DISPI_INDEX_XRES], h = s->vbe_regs[VBE_DISPI_INDEX_YRES];
+// A packed mode (8, 15, 16, 24 or 32 bits a pixel: VBE's, the Cirrus card's) as t386_vga_render_native draws the
+// VGA's: a line of it from the palette, or its RGB, as vga_graphic_refresh's 16-bit conversions do. start and pitch
+// in bytes; with the Cirrus card, its hardware cursor over the picture (the lines under where it was and is drawn
+// again when it moves or changes).
+static struct {
+    bool on;
+    int x, y, size;
+    uint32_t hash;   // its pattern and colours
+} nat_cursor;
+static bool nat_linear(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int max_h, bool force, T386Native* out,
+                       int w, int h, int bpp, uint32_t start, uint32_t line_offset) {
     if (bpp < 8 || w <= 0 || h <= 0 || w > max_w || h > max_h || h > NAT_MAX_H || (w & 7)) return false;
     uint32_t pal[256];
     uint32_t params = 0x811C9DC5u;
@@ -218,7 +230,7 @@ static bool nat_vbe(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int m
         update_palette256(s, pal);
         params = t386_mix(params, pal, sizeof(pal));
     }
-    const uint32_t geo[6] = { (uint32_t)w, (uint32_t)h, (uint32_t)bpp, s->vbe_start_addr, s->vbe_line_offset,
+    const uint32_t geo[6] = { (uint32_t)w, (uint32_t)h, (uint32_t)bpp, start, line_offset,
                               0x10000 };   // (not a VGA mode's)
     params = t386_mix(params, geo, sizeof(geo));
     // the pieces of video memory written since the last time, taken and cleared (a write meanwhile marks its piece
@@ -239,13 +251,34 @@ static bool nat_vbe(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int m
         for (int y = 0; y < h; y++) nat_row_hash[y] = ~0u;
         nat_params = params;
     }
+    // the hardware cursor: where it was and is, drawn again if it moved or changed
+    T386CirrusCursor k;
+    const bool kon = t386_cirrus_cursor(&k);
+    uint32_t khash = 0;
+    if (kon) {
+        khash = t386_mix(0x811C9DC5u, k.src, k.size == 64 ? 1024 : 256);
+        khash = t386_mix(khash, &k.color0, 2);
+        khash = t386_mix(khash, &k.color1, 2);
+    }
+    if (kon != nat_cursor.on || (kon && (k.x != nat_cursor.x || k.y != nat_cursor.y || k.size != nat_cursor.size ||
+                                         khash != nat_cursor.hash))) {
+        if (nat_cursor.on)
+            for (int y = nat_cursor.y; y < nat_cursor.y + nat_cursor.size && y < h; y++) nat_row_hash[y] = ~0u;
+        if (kon)
+            for (int y = k.y; y < k.y + k.size && y < h; y++) nat_row_hash[y] = ~0u;
+        nat_cursor.on = kon;
+        nat_cursor.x = k.x;
+        nat_cursor.y = k.y;
+        nat_cursor.size = k.size;
+        nat_cursor.hash = khash;
+    }
     // (lines start at a multiple of 4: the start address counts in 4 bytes, and a line is 8 pixels' multiple long)
-    const uint32_t line_bytes = (uint32_t)w * ((bpp + 7) / 8), line_offset = s->vbe_line_offset;
-    uint32_t addr = 4 * s->vbe_start_addr;
+    const uint32_t line_bytes = (uint32_t)w * ((bpp + 7) / 8);
+    uint32_t addr = start;
     int changed = 0;
     for (int y = 0; y < h; y++, addr += line_offset) {
         dirty[y] = 0;
-        if (!all) {
+        if (!all && nat_row_hash[y] != ~0u) {
             const uint32_t last = (addr + line_bytes - 1) >> t386_vram_shift;
             bool written = false;
             for (uint32_t i = addr >> t386_vram_shift; i <= last && i < 1024; i++) written |= written_pieces[i];
@@ -277,6 +310,10 @@ static bool nat_vbe(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int m
                 d[x] = ((v >> 8) & 0xf800) | ((v >> 5) & 0x07e0) | ((v >> 3) & 0x001f);
             }
         }
+        if (kon && y >= k.y && y < k.y + k.size) {
+            t386_cirrus_cursor_line(&k, y - k.y, d, w);
+            nat_row_hash[y] ^= 1;   // (drawn over: not the line's own picture, seen again next time it changes)
+        }
     }
     out->w = w;
     out->h = h;
@@ -288,8 +325,17 @@ static bool nat_vbe(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int m
     return true;
 }
 
+static bool nat_vbe(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int max_h, bool force, T386Native* out) {
+    return nat_linear(s, dst, dirty, max_w, max_h, force, out, s->vbe_regs[VBE_DISPI_INDEX_XRES],
+                      s->vbe_regs[VBE_DISPI_INDEX_YRES], s->vbe_regs[VBE_DISPI_INDEX_BPP], 4 * s->vbe_start_addr,
+                      s->vbe_line_offset);
+}
+
 bool t386_vga_render_native(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int max_h, bool force,
                             T386Native* out) {
+    T386CirrusMode cm;
+    if (t386_cirrus_mode(&cm))   // (a Cirrus mode)
+        return nat_linear(s, dst, dirty, max_w, max_h, force, out, cm.w, cm.h, cm.bpp, cm.start, cm.pitch);
     if (vbe_enabled(s) && s->gr[0x06] & 1) return nat_vbe(s, dst, dirty, max_w, max_h, force, out);
     if (!(s->gr[0x06] & 1) || vbe_enabled(s) || s->vga_ram_size < 0x40000) return false;   // text
     const int shift_control = (s->gr[0x05] >> 5) & 3;
@@ -431,11 +477,13 @@ void t386_vga_fw_update(void) {
         }
         if (!(s->msr & MSR_RAM_ENABLE)) f.kind = T386_FW_NONE;   // (writes go nowhere: vga.c)
         if (vbe_enabled(s)) f.kind = T386_FW_NONE;   // (t386_vga_write_fast marks what VBE modes' writes change)
+        if (t386_cl && (t386_cl->vga.sr[0x07] & 0x01)) f.kind = T386_FW_NONE;   // (a Cirrus mode: t386_cirrus.h)
     }
     if (s) {   // pieces of video memory: at most 1024 (2 KB each for 2 MB)
         t386_vram_shift = 11;
         while (((uint32_t)s->vga_ram_size >> t386_vram_shift) > 1024) ++t386_vram_shift;
     }
+    f.in_plane1 = f.kind == T386_FW_PLANE1 ? f.plane1 : NULL;
     t386_vga_fw = f;
 }
 
@@ -489,6 +537,7 @@ static inline void t386_vga_text_put(VGAState* s, uint32_t a, uint32_t v) {   //
 uint32_t t386_screen_copies;
 
 int t386_vga_write_fast(uint32_t off, int size, uint32_t v) {
+    if (t386_cirrus_window_write(off, size, v)) return 1;   // (a Cirrus mode)
     VGAState* s = t386_vga;
     if (!s || !(s->msr & MSR_RAM_ENABLE)) return 0;
     if (!off) t386_screen_copies++;
@@ -543,6 +592,7 @@ bool t386_vga_text_write_string(uint32_t off, const uint8_t* buf, int len) {
 }
 
 int t386_vga_read_fast(uint32_t off, int size, uint32_t* out) {
+    if (t386_cirrus_window_read(off, size, out)) return 1;   // (a Cirrus mode)
     VGAState* s = t386_vga;
     if (!s || !(s->msr & MSR_RAM_ENABLE)) return 0;
     uint32_t a;

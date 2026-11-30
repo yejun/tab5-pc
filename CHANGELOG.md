@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+Faster again, most of all for DOS games and 16-bit protected-mode programs; a Cirrus graphics card, DOS/32A in
+place of DOS/4GW, and a CPU bar in the side panel.
+
+Speed since 1.8.0, measured on a Tab5:
+
+- the game whose time demo went from 103 s to 87 s in 1.8.0: about 59 s now;
+- a 3D game under DOS/4GW: about a quarter more frames from DOS/32A alone, up to a fifth more from a routine for its
+  inner loop, a tenth more from the translator;
+- 16-bit protected-mode programs: 15 to 20% fewer host cycles per instruction (segment loads and far calls from a
+  descriptor cache);
+- systems that flush the TLB often: 23 to 39% fewer cycles per instruction (TLB entries kept while the page tables
+  agree);
+- every start is 2.5 s shorter (no BIOS boot menu wait).
+
+New:
+
+- `vga = cirrus` in a machine's ini file: a Cirrus Logic GD5446 card (ported from QEMU) with its own VGA BIOS,
+  blitter and hardware cursor.
+- Programs that come with DOS/4GW are started under DOS/32A, which the firmware holds (`dos32a = 0` turns it off;
+  serial `d32`).
+- A CPU bar in the side panel: how busy the PC keeps the emulator.
+
+Fixed:
+
+- Timer 2's output in mode 2 was inverted, and the BIOS had no copyright year text: a system information program
+  and a DOS benchmark stopped.
+- The VGA BIOS can't be written once loaded, as a PC's ROM (a system crashed at its shutdown after its display
+  driver cleared it).
+
 ## 1.8.0 (2026-11-22)
 
 Faster, mostly in the translator and under paging, with the emulator's own code in PSRAM, a fix for a crash, x87

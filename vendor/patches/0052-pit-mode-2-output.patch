@@ -1,0 +1,20 @@
+Timer output in mode 2 is high but for the last clock of each period. It was the other way round (low but for
+one moment a period), so bit 5 of port 61h read 0 with timer 2 in mode 2. A system information program divides
+by what it reads there, and stopped with "Divide overflow" at its CPU clock step.
+
+--- a/i8254.c
++++ b/i8254.c
+@@ -125,10 +125,9 @@
+ 		out = (d < s->count);
+ 		break;
+ 	case 2:
+-		if ((d % s->count) == 0 && d != 0)
+-			out = 1;
+-		else
+-			out = 0;
++		/* high but for the last clock of each period, as the 8254
++		   has it (it was the other way round) */
++		out = (d % s->count) != s->count - 1;
+ 		break;
+ 	case 3:
+ 		out = (d % s->count) < ((s->count + 1) >> 1);

@@ -55,6 +55,9 @@ mem_size = 16M
 vga_mem_size = 2M
 ; 1: the hard disks' geometry in the CMOS (some systems want it, others not)
 fill_cmos = 1
+; programs that come with the DOS/4GW extender are started under DOS/32A, which is faster here:
+; 1 = yes (as without this line), 0 = no
+;dos32a = 0
 ; the BIOS is built into the firmware; to use other images, put them on the card:
 ;bios = /sdcard/bios.bin
 ;vga_bios = /sdcard/vgabios.bin

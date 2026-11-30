@@ -1,0 +1,38 @@
+read_desc reads a descriptor in one step when its page is in the TLB, readable, plain RAM and holds all
+eight bytes (16-bit protected-mode programs load segment registers tens of thousands of times a second);
+else as before. t386_desc_fast: a switch, for measuring.
+
+--- a/i386.c
++++ b/i386.c
+@@ -1137,6 +1137,8 @@
+ 	else return modsib32(cpu, mod, rm, addr, seg);
+ }
+ 
++static inline bool in_iomem(uword addr);
++int t386_desc_fast = 1;   /* read_desc's short way (a switch, for measuring) */
+ static bool read_desc(CPUI386 *cpu, int sel, uword *w1, uword *w2)
+ {
+ 	OptAddr meml;
+@@ -1156,6 +1158,22 @@
+ 		dolog("read_desc: sel %04x base %x limit %x off %x\n", sel, base, limit, off);
+ 		THROW(EX_GP, sel & ~0x3);
+ 	}
++	/* The usual case in one step: the descriptor's page is in the TLB, readable, plain RAM, and holds all
++	 * eight bytes. Anything else goes the long way below (which also refills the TLB). */
++	if (t386_desc_fast) {
++		uword la = base + off, pa = la;
++		bool ok = (la & 0xfff) <= 0xff8;
++		if (ok && (cpu->cr0 & CR0_PG)) {
++			struct tlb_entry *ent = &(cpu->tlb.tab[(la >> 12) % tlb_size]);
++			ok = ent->lpgno == la >> 12 && !ent->pte_lookup[0][0];
++			pa = ent->xaddr ^ la;
++		}
++		if (ok && !in_iomem(pa) && pa + 8 <= (uword) cpu->phys_mem_size) {
++			if (w1) *w1 = pload32(cpu, pa);
++			*w2 = pload32(cpu, pa + 4);
++			return true;
++		}
++	}
+ 	if (w1) {
+ 		TRY(translate_laddr(cpu, &meml, 1, base + off, 4, 0));
+ 		*w1 = load32(cpu, &meml);
