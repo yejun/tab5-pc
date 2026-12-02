@@ -92,7 +92,7 @@ int t386_d32_ini(const char* section, const char* name, const char* value);   //
 extern int t386_d32_mode;                                                    // file; 0 off, 1 on)
 }
 
-static constexpr const char* FIRMWARE_VERSION = "1.8.0";
+static constexpr const char* FIRMWARE_VERSION = "1.9.0";
 static constexpr int EMU_W = 720, EMU_H = 480;     // tiny386's frame buffer (VGA output, centred in it)
 static constexpr int SCR_W = 1280, SCR_H = 720;    // landscape
 static constexpr int FB_W = 720, FB_H = 1280;      // the panel's native portrait frame buffer

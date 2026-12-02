@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.9.0 (2026-12-01)
 
 Faster again, most of all for DOS games and 16-bit protected-mode programs; a Cirrus graphics card, DOS/32A in
 place of DOS/4GW, and a CPU bar in the side panel.
