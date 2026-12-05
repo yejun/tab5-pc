@@ -1,0 +1,97 @@
+Sound Blaster: a block that is not auto-initialized and plays for under 10 ms raises its interrupt when its playing
+time is over (by get_uticks), not as soon as its bytes have gone into the sound buffer, which was at the next step.
+Second Reality's card test plays 5 bytes at 8 kHz (0.6 ms) and waits for two interrupts, its handler starting the
+next block at each one: with the interrupt back at once, the handler ran again straight after its IRET, the main
+loop got no instruction, and the test never ended ("Failed to initialize the selected soundcard"). Longer blocks
+are as before (their interrupt when the buffer has taken them).
+
+--- a/sb16.c
++++ b/sb16.c
+@@ -123,6 +123,11 @@
+     int nzero;
+ 
+     int left_till_irq;
++    /* A block that is not auto-initialized and plays for under 10 ms: its interrupt at its end, not when its
++       bytes have gone into the sound buffer (at once). Second Reality's card test plays 5 bytes from its interrupt
++       handler, each interrupt starting the next: arriving at once, they left its main loop no instruction. */
++    int irq_wait;
++    uint32_t irq_due;
+ 
+     int dma_running;
+     int bytes_per_second;
+@@ -225,6 +230,15 @@
+     }
+ }
+ 
++uint32_t get_uticks();
++static void block_end (SB16State *s)   /* a block starts: when it ends, if that is within 10 ms */
++{
++    uint32_t us = s->bytes_per_second > 0 && s->block_size > 0
++        ? (uint32_t)((uint64_t)s->block_size * 1000000 / s->bytes_per_second) : 0;
++    s->irq_wait = 0;
++    s->irq_due = get_uticks() + (us < 10000 ? us : 0);
++}
++
+ #if 0
+ static void aux_timer (void *opaque)
+ {
+@@ -280,6 +294,7 @@
+     s->freq >>= s->fmt_stereo;
+     s->left_till_irq = s->block_size;
+     s->bytes_per_second = (s->freq << s->fmt_stereo);
++    block_end (s);
+     /* s->highspeed = (mask & DMA8_HIGH) != 0; */
+     s->dma_auto = (mask & DMA8_AUTO) != 0;
+     s->align = (1 << s->fmt_stereo) - 1;
+@@ -362,6 +377,7 @@
+     s->left_till_irq = s->block_size;
+ 
+     s->bytes_per_second = (s->freq << s->fmt_stereo) << (s->fmt_bits == 16);
++    block_end (s);
+     s->highspeed = 0;
+     s->align = (1 << (s->fmt_stereo + (s->fmt_bits == 16))) - 1;
+     if (s->block_size & s->align) {
+@@ -904,6 +920,7 @@
+     s->in_index = 0;
+     s->out_data_len = 0;
+     s->left_till_irq = 0;
++    s->irq_wait = 0;
+     s->needed_bytes = 0;
+     s->block_size = -1;
+     s->nzero = 0;
+@@ -1255,6 +1272,18 @@
+         s->left_till_irq = s->block_size;
+     }
+ 
++    if (s->irq_wait) {
++        if ((int32_t)(get_uticks() - s->irq_due) < 0) {
++            return dma_pos;
++        }
++        s->irq_wait = 0;
++        s->mixer_regs[0x82] |= (nchan & 4) ? 2 : 1;
++        s->set_irq(s->pic, s->irq, 1);
++        control (s, 0);
++        speaker (s, 0);
++        return dma_pos;
++    }
++
+     if (s->voice) {
+         free = s->audio_free & ~s->align;
+         if ((free <= 0) || !dma_len) {
+@@ -1284,12 +1313,16 @@
+     s->left_till_irq -= written;
+ 
+     if (s->left_till_irq <= 0) {
++        if (s->dma_auto == 0 && (int32_t)(get_uticks() - s->irq_due) < 0) {
++            s->irq_wait = 1;
++        } else {
+         s->mixer_regs[0x82] |= (nchan & 4) ? 2 : 1;
+         s->set_irq(s->pic, s->irq, 1);
+         if (s->dma_auto == 0) {
+             control (s, 0);
+             speaker (s, 0);
+         }
++        }
+     }
+ 
+ #ifdef DEBUG_SB16_MOST

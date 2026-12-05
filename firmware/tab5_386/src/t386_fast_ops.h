@@ -570,6 +570,7 @@ FL(op_int): {   // INT n in real mode: push FLAGS, CS, IP; CS:IP from the vector
 	eip = off;
 	LOAD_CS(sel);
 	cpu->flags &= ~(IF | TF);
+	t386_soft_int = 1;   // (run with the trap flag set: no single-step trap after it, cpui386_step)
 	RELOAD; }
 FL(op_iret): {   // in protected mode by tiny386's pmret; in real mode, 16-bit
 	if (PROTECTED) PM_FAR(pmret(cpu, opsz16, 0, true));

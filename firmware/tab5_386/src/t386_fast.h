@@ -1412,6 +1412,7 @@ void cpui386_step(CPUI386 *cpu, int stepcount)
 #endif
 	// the trap flag (a debugger's single steps): one instruction, by the fast path or tiny386, then the debug trap
 	const bool tf = cpu->flags & TF;
+	t386_soft_int = 0;
 #ifdef T386_JIT
 	int ret = tf ? fast_exec(cpu, 1) : jit_exec(cpu, stepcount);
 #else
@@ -1445,7 +1446,9 @@ void cpui386_step(CPUI386 *cpu, int stepcount)
 		
 
 		fast_deliver(cpu, cpu->excno, pusherr);
-	} else if (tf) {   // a trap after the instruction, as QEMU's: vector 1, DR6's BS set, the next instruction pushed
+	} else if (tf && !t386_soft_int) {   // a trap after the instruction, as QEMU's: vector 1, DR6's BS set, the next
+		// instruction pushed. Not after INT n: it has pushed the flags with TF and cleared it, its handler's first
+		// instruction is next (a second frame there made the handler run twice: Second Reality's loader)
 		cpu->dr[6] |= 0x4000;
 		cpu->ip = cpu->next_ip;
 		fast_deliver(cpu, EX_DB, false);

@@ -1,0 +1,25 @@
+INT n run with the trap flag set enters its handler and no single-step trap follows (the flags it pushed
+have TF, and TF is cleared): t386_soft_int tells the fast path's step (t386_fast.h), which delivered the trap as
+well, a second frame pointing at the handler's first instruction. A protected loader that single-steps over its
+own INT (Second Reality) ran its handler twice and jumped into nothing.
+
+--- a/i386.c
++++ b/i386.c
+@@ -2406,6 +2406,7 @@
+ 	}
+ 
+ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
++int t386_soft_int;   /* set by INT n once its handler is entered (the trap flag: no single-step trap follows) */
+ 
+ #define INT(i, li, _) \
+ 	/*dolog("int %02x %08x %04x:%08x\n", li(i), REGi[0], SEGi(SEG_CS), cpu->ip);*/ \
+@@ -2417,7 +2418,8 @@
+ 	if (!call_isr(cpu, li(i), false, 0)) { \
+ 		cpu->ip = oldip; \
+ 		return false; \
+-	}
++	} \
++	t386_soft_int = 1;
+ 
+ #define IRET() \
+ 	if ((cpu->cr0 & 1) && (!(cpu->flags & VM) || get_IOPL(cpu) < 3)) { \

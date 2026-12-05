@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- No single-step trap after `INT n` run with the trap flag set: the handler was entered and then trapped as well,
+  so it ran twice. Second Reality (Future Crew's 1993 demo) hung on a black screen before its setup menu.
+- Sound Blaster: a block that is not auto-initialized and plays for under 10 ms raises its interrupt when its
+  playing time is over, not at once. Second Reality's card test ("Failed to initialize the selected soundcard")
+  passes; the demo needs EMS with a page frame (`FRAME=D000` on the EMS driver's line).
+
 ## 1.9.0 (2026-12-01)
 
 Faster again, most of all for DOS games and 16-bit protected-mode programs; a Cirrus graphics card, DOS/32A in
