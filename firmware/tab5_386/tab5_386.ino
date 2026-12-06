@@ -35,6 +35,7 @@
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <atomic>
+#include <mutex>
 extern "C" {
 extern int t386_desc_fast;
 extern uint32_t t386_halt_steps;
@@ -197,7 +198,11 @@ static void pc_hold(bool on) {
   while (!g_held) vTaskDelay(1);
 }
 
+// (one at a time: a resume from another task in the middle of a pause's pc_hold(true) would take g_hold back to 0
+// and leave that pc_hold waiting for a stop that never comes)
 static void pc_set_paused(bool on) {
+  static std::mutex m;
+  std::lock_guard<std::mutex> l(m);
   if (g_user_pause.exchange(on) == on) return;
   pc_hold(on);
 }
@@ -1507,7 +1512,7 @@ void loop() {
     }
     g_held = false;
     // (looked at again: a pc_hold between the check above and this line saw the last hold's g_held and returned)
-    if (g_hold) continue;
+    if (g_hold || g_pc_off) continue;
     if (uxQueueMessagesWaiting(g_input)) input_deliver();
     mouse_flush();
     if (g_gnet_rx && uxQueueMessagesWaiting(g_gnet_rx)) guest_net_deliver();

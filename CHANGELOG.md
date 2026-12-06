@@ -10,7 +10,8 @@
 - Web page: a delete request with the path `/.` on a PC disk passed the "not the whole disk" check and would have
   deleted everything on that disk. Paths with a `.` part are refused.
 - The PC could run one more step after something asked it to stop (Wi-Fi switched on, a disk opened from the web
-  page, a CD changed), if the request fell into a window of a few instructions. Closed.
+  page, a CD changed), if the request fell into a window of a few instructions. Closed. A pause and a resume
+  from two places at once (the screen and the web page) could also leave the first one waiting for good.
 
 ## 1.9.0 (2026-12-01)
 
