@@ -186,7 +186,7 @@ static std::atomic<int> g_hold{0};
 static std::atomic<bool> g_cold_reset{false};
 static void pc_cold_reset() { g_cold_reset = true; }
 static std::atomic<bool> g_held{false};    // loop() is holding (not inside pc_step)
-static bool g_user_pause = false;
+static std::atomic<bool> g_user_pause{false};   // (set from the screen's task and the web server's)
 // Stopped from the web page (web.h, pc_stop): held for good, its images free to delete or replace; the Tab5 restarts
 // to start it again.
 static std::atomic<bool> g_pc_stopped{false};
@@ -198,8 +198,7 @@ static void pc_hold(bool on) {
 }
 
 static void pc_set_paused(bool on) {
-  if (on == g_user_pause) return;
-  g_user_pause = on;
+  if (g_user_pause.exchange(on) == on) return;
   pc_hold(on);
 }
 
@@ -1507,6 +1506,8 @@ void loop() {
       continue;
     }
     g_held = false;
+    // (looked at again: a pc_hold between the check above and this line saw the last hold's g_held and returned)
+    if (g_hold) continue;
     if (uxQueueMessagesWaiting(g_input)) input_deliver();
     mouse_flush();
     if (g_gnet_rx && uxQueueMessagesWaiting(g_gnet_rx)) guest_net_deliver();

@@ -81,7 +81,9 @@ static esp_err_t send_error(httpd_req_t* req, const char* status, const String& 
 }
 
 static bool path_ok(const String& p) {
-  return p.startsWith("/") && p.indexOf("/../") < 0 && !p.endsWith("/..") && p.indexOf('\\') < 0;
+  // ("." too: "/." of a disk is its root, which h_delete's "not the whole disk" would not know)
+  return p.startsWith("/") && p.indexOf("/../") < 0 && !p.endsWith("/..") && p.indexOf("/./") < 0 && !p.endsWith("/.") &&
+         p.indexOf('\\') < 0;
 }
 
 // The local path for vol + path, opening a PC disk if need be (with g_disk_lock held). Empty on error.

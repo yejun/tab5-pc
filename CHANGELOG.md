@@ -7,6 +7,10 @@
 - Sound Blaster: a block that is not auto-initialized and plays for under 10 ms raises its interrupt when its
   playing time is over, not at once. Second Reality's card test ("Failed to initialize the selected soundcard")
   passes; the demo needs EMS with a page frame (`FRAME=D000` on the EMS driver's line).
+- Web page: a delete request with the path `/.` on a PC disk passed the "not the whole disk" check and would have
+  deleted everything on that disk. Paths with a `.` part are refused.
+- The PC could run one more step after something asked it to stop (Wi-Fi switched on, a disk opened from the web
+  page, a CD changed), if the request fell into a window of a few instructions. Closed.
 
 ## 1.9.0 (2026-12-01)
 
