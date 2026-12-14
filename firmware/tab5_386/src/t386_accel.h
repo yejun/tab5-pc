@@ -6,6 +6,8 @@
 // Port T386_ACCEL_PORT: reading it (32 bits) gives T386_ACCEL_MAGIC (no engine: all ones); writing it the physical
 // address of a command block in guest RAM, which is done before the OUT returns, and its result word set (0: done).
 // Offsets are bytes in video memory (the linear frame buffer's start is 0); widths are pixels of bpp bytes.
+// Sprig Linux patch 0008 adds TEXT for the 8-bit console. Both pointers are consumed synchronously, so
+// neither the cells nor the 4096-byte font need registration or invalidation on a font change.
 #pragma once
 #include <stddef.h>
 #include <string.h>
@@ -13,13 +15,14 @@
 
 #define T386_ACCEL_PORT 0xf1e0
 #define T386_ACCEL_MAGIC 0x7386acceu
-enum { T386_ACCEL_FILL = 1, T386_ACCEL_COPY = 2, T386_ACCEL_MONO = 3 };
+enum { T386_ACCEL_FILL = 1, T386_ACCEL_COPY = 2, T386_ACCEL_MONO = 3, T386_ACCEL_TEXT = 4 };
 struct t386_accel_cmd {
     uint32_t op;
     uint32_t dst, pitch, width, height, bpp;   // the rectangle written (bpp: 1, 2 or 4)
-    uint32_t fg, bg;                           // FILL: fg the colour; MONO: the colours for 1 and 0 bits
+    uint32_t fg, bg;                           // FILL: fg the colour; MONO and TEXT: colours for 1 and 0 bits
     uint32_t src, src_pitch;                   // COPY: the rectangle's offset (pitch: dst's); MONO: the bitmap's
                                                // physical address and bytes a row (the first pixel in bit 7)
+                                               // TEXT: physical addresses of u16 cells and the 256-glyph 8x16 font
     uint32_t rop;                              // FILL: 0 copy, 1 xor
     uint32_t result;
 };
@@ -84,6 +87,38 @@ static uint32_t t386_accel_run(PC* pc, struct t386_accel_cmd* c) {
             for (uint32_t x = 0; x < c->width; x++, p += bpp) {
                 const uint32_t v = (s[x >> 3] >> (7 - (x & 7))) & 1 ? c->fg : c->bg;
                 t386_accel_put(p, bpp, v);
+            }
+        }
+        break;
+    }
+    case T386_ACCEL_TEXT: {
+        // Sprig fbcon groups cells with the same foreground and background. The low byte of each
+        // little-endian cell selects one glyph. Reject the whole run before drawing if it doesn't fit.
+        const uint32_t count = c->width / 8;
+        if (bpp != 1 || c->height != 16 || (c->width & 7) || (((uintptr_t)d | c->pitch) & 3) ||
+            (uint64_t)c->src + count * 2 > (uint64_t)pc->phys_mem_size ||
+            (uint64_t)c->src_pitch + 256 * 16 > (uint64_t)pc->phys_mem_size)
+            return 1;
+        const uint8_t* cells = (const uint8_t*)pc->phys_mem + c->src;
+        const uint8_t* font = (const uint8_t*)pc->phys_mem + c->src_pitch;
+        // A nibble selects four indexed pixels, leftmost bit first, in little-endian memory.
+        static const uint32_t mask[16] = {
+            0x00000000, 0xff000000, 0x00ff0000, 0xffff0000,
+            0x0000ff00, 0xff00ff00, 0x00ffff00, 0xffffff00,
+            0x000000ff, 0xff0000ff, 0x00ff00ff, 0xffff00ff,
+            0x0000ffff, 0xff00ffff, 0x00ffffff, 0xffffffff,
+        };
+        const uint32_t bg = (uint8_t)c->bg * 0x01010101u;
+        const uint32_t delta = bg ^ ((uint8_t)c->fg * 0x01010101u);
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t* glyph = font + cells[i * 2] * 16;
+            for (uint32_t y = 0; y < 16; y++) {
+                const uint8_t bits = glyph[y];
+                uint8_t* p = __builtin_assume_aligned(d + i * 8 + y * c->pitch, 4);
+                const uint32_t left = bg ^ (delta & mask[bits >> 4]);
+                const uint32_t right = bg ^ (delta & mask[bits & 15]);
+                memcpy(p, &left, 4);
+                memcpy(p + 4, &right, 4);
             }
         }
         break;
