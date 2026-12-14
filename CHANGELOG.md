@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Sprig Linux's graphics console is faster with a Sprig kernel that has its patch 0008: the display engine
+  draws runs of text itself from the screen's cells and the 8x16 font (a new command of the engine at port
+  0xf1e0), where the kernel made a bitmap of every run before. On the Tab5 a full page of text is drawn in 28%
+  less time and a scrolling colour listing in 25% less; single characters written here and there take as long
+  as before. Other kernels are not affected.
 - No single-step trap after `INT n` run with the trap flag set: the handler was entered and then trapped as well,
   so it ran twice. Second Reality (Future Crew's 1993 demo) hung on a black screen before its setup menu.
 - Sound Blaster: a block that is not auto-initialized and plays for under 10 ms raises its interrupt when its
