@@ -1,12 +1,57 @@
 # Changelog
 
-## Unreleased
+## 1.10.0 (2026-12-17)
 
+The Tab5 as a joystick; faster again, most of all for systems with paging and programs under an EMS driver; and
+Second Reality runs.
+
+New:
+
+- **The Tab5 as the PC's joystick** (settings panel "Joystick", off by default and remembered): a game port at
+  201h with one stick and two buttons. Tilting the Tab5 moves the stick, 25 degrees to its end; touching the left
+  half of the PC's picture presses the first button, the right half the second (the touchpad is off meanwhile).
+  The stick's centre is how the Tab5 is held when the joystick is switched on, when the settings panel closes, or
+  when three fingers touch the screen. With the joystick off the port is absent, as before. Serial
+  `joy [0|1|centre|range <degrees>]`.
+
+Faster:
+
+- The game whose time demo took about 59 s in 1.9.0: about 57 s now (2084 and 2007 of its ticks, the two
+  versions measured in turns on one Tab5). The figures below were measured change by change.
+- The translator has more memory and uses it better. Its code cache and its tables of blocks and links are one
+  piece, shared out by what the blocks took at the last fill (a table that was full with the cache 60% used had
+  everything translated again); a block's record is 64 bytes for 96. The part of the picture buffer that only
+  modes larger than 720 x 480 use is the translator's while no such mode is on (0.88 MB), and tiny386's picture
+  and the native renderer's share one buffer (0.69 MB). A big protected-mode system at 640 x 480 starts programs
+  6% sooner with the first of these and 4% with the second.
+- With Wi-Fi off since the Tab5's start, the translator's jump cache (128 KB) is in internal RAM, which needs no
+  second-level cache: a big protected-mode system runs 10 to 14% more instructions in the same time. Switching
+  Wi-Fi on moves it to PSRAM.
+- Shorter translated code: `INC` and `DEC` and conditions at a block's start no longer call into C for the flags,
+  no flags are stored on the way into a block that begins with a read-modify-write of memory, flat 32-bit blocks
+  don't check DS and ES for null selectors, `LEA` and operations on memory take fewer instructions. A 3D game's
+  time demo is 2.5% faster from the last of these alone.
+- x87: a run of instructions checks its results once, by the FPU's flags, where each was tested on its own;
+  arithmetic with a 32-bit integer in memory (`FIADD` and the like) is done in place.
+- Paging: a TLB entry pushed out of its slot gets a second chance (two pages that share a slot no longer cost a
+  walk of the page tables at every turn); a page that was a page table and is one no longer stops being watched;
+  writes into code that are known to hit nothing are remembered by page; a flush looks only at the page table
+  entries written since the last one. Programs under an EMS driver, which reloads CR3 at every mapping call, take
+  about 15% fewer host cycles per instruction (Second Reality's last part: 130 to 112).
+- Cirrus card: the blitter's large plain copies run in the background by the chip's DMA (a game that copies its
+  whole frame to the screen: 7.6% more instructions a second), and `REP MOVS` into video memory takes the bulk
+  way also when its source or destination is misaligned.
+- A known routine more (as the two games' inner loops before): one game's SHA-1 check of its data files at every
+  start, 43 of the 99 seconds to its menu, is done by a routine of the translator's own when the code's bytes
+  are exactly the known ones: 62 seconds to the menu. `jit known 0` switches all of these off.
 - Sprig Linux's graphics console is faster with a Sprig kernel that has its patch 0008: the display engine
   draws runs of text itself from the screen's cells and the 8x16 font (a new command of the engine at port
   0xf1e0), where the kernel made a bitmap of every run before. On the Tab5 a full page of text is drawn in 28%
   less time and a scrolling colour listing in 25% less; single characters written here and there take as long
   as before. Other kernels are not affected.
+
+Fixed:
+
 - No single-step trap after `INT n` run with the trap flag set: the handler was entered and then trapped as well,
   so it ran twice. Second Reality (Future Crew's 1993 demo) hung on a black screen before its setup menu.
 - Sound Blaster: a block that is not auto-initialized and plays for under 10 ms raises its interrupt when its
