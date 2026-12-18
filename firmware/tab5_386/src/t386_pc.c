@@ -180,6 +180,7 @@ static void t386_set_pci_vga_bar(void* opaque, int bar_num, uint32_t addr, bool 
 }
 #include "t386_accel.h"   // (the 2D engine for Linux's graphics console)
 #include "t386_cirrus_pc.h"
+#include "t386_joy.h"   // (the game port: one joystick)
 void t386_lfb_hooks(void) {
     t386_cb->io_read16 = t386_io_read16;
     t386_cb->iomem_write8 = t386_iomem_write8;
@@ -190,4 +191,5 @@ void t386_lfb_hooks(void) {
     t386_cb->iomem_read32 = t386_iomem_read32;
     t386_accel_hooks(t386_cb);   // (and the 2D engine's port)
     t386_cirrus_hooks(t386_cb);   // (and the Cirrus card's BARs, in front)
+    t386_joy_hooks(t386_cb);   // (and the game port)
 }

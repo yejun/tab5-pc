@@ -6,6 +6,7 @@
 // PSRAM has free when it starts (after the PC and its pictures) but 1.5 MB, for what comes after (WiFi's packets,
 // uploads, disks): a code cache of 3 to 8 MB.
 #define T386_JIT
+#define T386_D32_EXTERN   // (DOS/32A's image: t386_d32_data.c has it, in flash)
 #define T386_JIT_CACHE_SIZE (3 << 20)
 #define T386_JIT_CACHE_MAX (8 << 20)
 #define T386_JIT_ROOM() t386_jit_room()
@@ -14,6 +15,7 @@
 // has little room left: WiFi's packets, uploads)
 #define T386_PD_ARENA 0
 #define T386_PD_ALLOC(n) heap_caps_calloc(1, (n), MALLOC_CAP_SPIRAM)
+#include <stdio.h>
 #include "esp_heap_caps.h"
 #include "esp_cache.h"
 #include "esp_cpu.h"
@@ -21,11 +23,92 @@
 #include "hal/mmu_hal.h"
 #include "hal/mmu_ll.h"
 static void* t386_jit_alloc(size_t n) { return heap_caps_aligned_calloc(128, 1, n, MALLOC_CAP_SPIRAM); }
+// (experiment, serial "hot N": tables of the translator in internal RAM, which needs no second-level cache, when
+// Wi-Fi leaves it free; bit 2 the indirect jump cache, bit 4 the block hash and the pages' block lists)
+int t386_hot;
+// The indirect jump cache (128 KB) in internal RAM while Wi-Fi has not been started (tab5_386.ino sets
+// t386_ijc_internal at the start; Wi-Fi's driver takes 130 to 160 KB of internal RAM once it starts, and without
+// it 187 KB is free): a big protected-mode system runs 10 to 14% more instructions in the same time.
+// 40 KB is left for the others (USB devices, the card's DMA). t386_ijc_to_psram moves it out when Wi-Fi is asked for.
+int t386_ijc_internal;
+static bool t386_ijc_is_internal;
+static void* t386_jit_alloc_hot(int bit, size_t n)
+{
+	const size_t free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL), largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+	const bool ijc = bit == 2 && t386_ijc_internal && !(t386_hot & 2048) &&
+			 largest >= n + 4096 && free >= n + (40 << 10);
+	void *p = (t386_hot & bit) || ijc ? heap_caps_aligned_calloc(128, 1, n, MALLOC_CAP_INTERNAL) : NULL;
+	if (bit == 2) t386_ijc_is_internal = p != NULL;
+	// (static data grown by a kilobyte has cost this silently before: said aloud here, where the memory is asked
+	// for (jit_init, at the translator's first step: after all that setup() allocates), and in the serial "hot")
+	if (bit == 2 && !p && t386_ijc_internal && !(t386_hot & 2048))
+		fprintf(stderr, "WARNING: Wi-Fi is off but the translator's jump cache is in PSRAM: too little internal RAM in one piece (%u free, largest block %u, %u wanted)\n",
+			(unsigned)free, (unsigned)largest, (unsigned)n);
+	return p ? p : t386_jit_alloc(n);
+}
+#define T386_JIT_ALLOC_HOT(bit, n) t386_jit_alloc_hot(bit, n)
 static size_t t386_jit_room(void)
 {
-  const size_t free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-  return free > (3 << 19) ? free - (3 << 19) : 0;
+  const size_t free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM), keep = (t386_hot & 256) ? 1 << 19 : 3 << 19;   // (serial "hot")
+  return free > keep ? free - keep : 0;
 }
+// The part of the picture's buffer that only modes larger than 720 x 480 use (tab5_386.ino sets the piece and draws
+// from core 0) is the translator's while no such mode is on: its links' table (t386_jit.h, T386_JIT_BORROW; core 1).
+// t386_lend_state: 0 nobody's, 1 the translator's, 2 the picture's; taken from 0 by compare and swap, set back to 0
+// by the one that has it. t386_lend_want: the picture needs it, the translator gives it back between two steps.
+uint8_t *t386_lend_mem;
+size_t t386_lend_size;
+int t386_lend_state;
+volatile int t386_lend_want;
+static void *t386_jit_borrow(size_t *n)
+{
+	int nobody = 0;
+	if (!t386_lend_mem || !__atomic_compare_exchange_n(&t386_lend_state, &nobody, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+		return NULL;
+	*n = t386_lend_size;
+	return t386_lend_mem;
+}
+static void t386_jit_borrow_back(void)
+{
+	t386_lend_want = 0;
+	__atomic_store_n(&t386_lend_state, 0, __ATOMIC_SEQ_CST);
+}
+#define T386_JIT_BORROW(n) t386_jit_borrow(n)
+#define T386_JIT_BORROW_WANTED() t386_lend_want
+#define T386_JIT_BORROW_BACK() t386_jit_borrow_back()
+// The Cirrus blitter's large plain copies in the background (t386_cirrus.h, cl_dma_try): the AXI DMA's async memcpy,
+// PSRAM to PSRAM. It writes the source's cache lines back itself and drops the destination's before it starts;
+// t386_cl_dma_end drops them again once it has ended (the CPU, or the picture's renderer on core 0, may have read
+// some meanwhile; the L1 data cache is the two cores' one). The driver is set up on the first copy, on core 1: its
+// interrupt there, which only says the copy has ended.
+#include "esp_async_memcpy.h"
+static async_memcpy_handle_t t386_mcp;
+static volatile int t386_mcp_done = 1;
+static bool t386_mcp_failed;
+static bool t386_mcp_cb(async_memcpy_handle_t h, async_memcpy_event_t* e, void* arg)
+{
+	(void) h, (void) e, (void) arg;
+	t386_mcp_done = 1;
+	return false;
+}
+bool t386_cl_dma_start(void* dst, const void* src, size_t n)
+{
+	if (!t386_mcp && !t386_mcp_failed) {
+		async_memcpy_config_t c = ASYNC_MEMCPY_DEFAULT_CONFIG();
+		c.backlog = 2;
+		c.dma_burst_size = 64;
+		if (esp_async_memcpy_install_gdma_axi(&c, &t386_mcp) != ESP_OK) t386_mcp = NULL, t386_mcp_failed = true;
+	}
+	if (!t386_mcp) return false;
+	t386_mcp_done = 0;
+	if (esp_async_memcpy(t386_mcp, dst, (void*) src, n, t386_mcp_cb, NULL) == ESP_OK) return true;
+	t386_mcp_done = 1;
+	return false;
+}
+int t386_cl_dma_done(void) { return t386_mcp_done; }
+void t386_cl_dma_end(void* dst, size_t n) { esp_cache_msync(dst, n, ESP_CACHE_MSYNC_FLAG_DIR_M2C); }
+uint32_t t386_cl_dma_align(void) { return 128; }   // (PSRAM's cache line: the destination's lines are dropped whole)
+
 // The pagemap (a byte per 4 KB page of the 4 GB address space: 1 MB of addresses) in 128 KB of PSRAM. The MMU maps
 // PSRAM in 64 KB pages: the first of the range (pages up to 256 MB, where RAM is) onto a page of its own, the 15 others
 // all onto one page that holds fill, which nothing writes. (Both pages from the heap, kept, their heap addresses no
@@ -181,3 +264,22 @@ void t386_cpu_regs(CPUI386* cpu, char* buf, int len) {
         n += b < 0 ? snprintf(buf + n, len - n, " --") : snprintf(buf + n, len - n, " %02x", b);
     }
 }
+
+#ifdef T386_JIT
+// The indirect jump cache out of internal RAM, for Wi-Fi's driver (net.h, wifi_enable). The caller holds the PC
+// between steps (pc_hold). False: no PSRAM for it, it stays (and Wi-Fi will find too little internal RAM).
+bool t386_ijc_to_psram(void)
+{
+	t386_ijc_internal = 0;
+	if (!t386_ijc_is_internal) return true;
+	void *p = t386_jit_alloc(t386_jit_ijc_bytes());
+	if (!p) return false;
+	heap_caps_free(t386_jit_ijc_move(p));
+	t386_ijc_is_internal = false;
+	return true;
+}
+int t386_ijc_where(void) { return t386_ijc_is_internal; }
+#else
+bool t386_ijc_to_psram(void) { return true; }
+int t386_ijc_where(void) { return 0; }
+#endif

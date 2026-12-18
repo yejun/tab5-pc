@@ -419,8 +419,68 @@ static int cirrus_bitblt_solidfill(CirrusVGAState* s, int blt_rop) {
     return 1;
 }
 
+// The plain copy of a large region that is one piece of video memory (a game's whole frame onto the
+// screen: 256 KB, 5% of core 1 by memmove) in the background, by the platform's DMA: t386_cl_dma_start starts it (or
+// says no), t386_cl_dma_done says it has ended, t386_cl_dma_end then drops the CPU's cache lines of the destination.
+// Until it has ended the blitter stays busy (GR31), as a card's does: the guest's driver waits for that before it
+// reads the destination, writes the source or starts the next blit (a read of GR31 looks; a blit started or reset,
+// or video memory reached through the card, waits for the end; the PC's loop looks after every step,
+// t386_cirrus_dma_poll). The other blitter registers take writes meanwhile, and GR31 too when it neither starts nor
+// resets (one system's driver turns auto start on right after each start: waiting there waited for every copy). The destination's rows are marked
+// changed for the picture at the end. The guest's own
+// reads and writes of video memory through its TLB entries don't wait: a driver that doesn't wait for the blitter
+// would see the copy unfinished, as on a card. Serial "cirrus dma 0|1".
+int t386_cirrus_dma = 1;
+uint32_t t386_cl_dma_why[7];   // copies by what was done: 0 in the background, 1 too small, 2 not one piece,
+                               // 3 not aligned, 4 wraps or overlaps, 5 switched off, 6 the DMA said no ("cirrus")
+uint32_t t386_cl_dma_kb, t386_cl_dma_waits, t386_cl_dma_open;   // (waited for its end; polls that found it running)
+uint32_t t386_cl_dma_wait_by[6];   // waits by what came: 0 GR31 written, 1 a blit started (auto start), 2 the A0000
+                                   // window, 3 BAR 0 or 1 written, 4 read, 5 a string written ("cirrus")
+__attribute__((weak)) bool t386_cl_dma_start(void* dst, const void* src, size_t n) { (void)dst, (void)src, (void)n; return false; }
+__attribute__((weak)) int t386_cl_dma_done(void) { return 1; }
+__attribute__((weak)) void t386_cl_dma_end(void* dst, size_t n) { (void)dst, (void)n; }
+__attribute__((weak)) uint32_t t386_cl_dma_align(void) { return 128; }
+#define CL_DMA_MIN (16u << 10)
+static struct { bool on; uint32_t dst, w, h; } cl_dma;
+static bool cl_dma_try(CirrusVGAState* s) {
+    const uint32_t w = s->cirrus_blt_width, h = s->cirrus_blt_height, m = s->cirrus_addr_mask;
+    const uint32_t d = s->cirrus_blt_dstaddr, sa = s->cirrus_blt_srcaddr, n = w * h, a = t386_cl_dma_align() - 1;
+    int why;
+    if (!t386_cirrus_dma) why = 5;
+    else if (h > 1 && (s->cirrus_blt_dstpitch != (int)w || s->cirrus_blt_srcpitch != (int)w)) why = 2;
+    else if (n < CL_DMA_MIN) why = 1;
+    else if (((d | sa | n) & a) || ((uintptr_t)s->vga.vram_ptr & a)) why = 3;
+    else if (d + n > m + 1 || sa + n > m + 1 || (d < sa + n && sa < d + n)) why = 4;
+    else why = t386_cl_dma_start(s->vga.vram_ptr + d, s->vga.vram_ptr + sa, n) ? 0 : 6;
+    t386_cl_dma_why[why]++;
+    if (why) return false;
+    cl_dma.on = true, cl_dma.dst = d, cl_dma.w = w, cl_dma.h = h;
+    t386_cl_dma_kb += n >> 10;
+    return true;
+}
+// The background copy's end, if it has ended (or waited for: wait); the blitter idle then. On core 1, the PC's.
+void t386_cirrus_dma_poll(int wait) {   // (wait: 1 + what came, t386_cl_dma_wait_by)
+    if (!cl_dma.on) return;
+    if (wait) t386_cl_dma_wait_by[wait - 1]++;
+    if (!t386_cl_dma_done()) {
+        if (!wait) {
+            t386_cl_dma_open++;
+            return;
+        }
+        t386_cl_dma_waits++;
+        while (!t386_cl_dma_done()) {}
+    }
+    CirrusVGAState* s = t386_cl;
+    t386_cl_dma_end(s->vga.vram_ptr + cl_dma.dst, cl_dma.w * cl_dma.h);
+    cl_dma.on = false;
+    cirrus_invalidate_region(s, cl_dma.dst, cl_dma.w, cl_dma.w, cl_dma.h);
+    cirrus_bitblt_reset(s);
+}
+#define CL_DMA_WAIT(by) do { if (cl_dma.on) t386_cirrus_dma_poll((by) + 1); } while (0)
+
 static int cirrus_bitblt_videotovideo_copy(CirrusVGAState* s) {
     if (blit_is_unsafe(s, false)) return 0;
+    if (s->cirrus_rop == cirrus_bitblt_copy_fwd && cl_dma_try(s)) return 2;   // (in the background: still busy)
     (*s->cirrus_rop)(s, s->cirrus_blt_dstaddr, s->cirrus_blt_srcaddr, s->cirrus_blt_dstpitch, s->cirrus_blt_srcpitch,
                      s->cirrus_blt_width, s->cirrus_blt_height);
     cirrus_invalidate_region(s, s->cirrus_blt_dstaddr, s->cirrus_blt_dstpitch, s->cirrus_blt_width,
@@ -492,11 +552,12 @@ static int cirrus_bitblt_cputovideo(CirrusVGAState* s) {
 static int cirrus_bitblt_videotovideo(CirrusVGAState* s) {
     const int ret = (s->cirrus_blt_mode & CIRRUS_BLTMODE_PATTERNCOPY) ? cirrus_bitblt_common_patterncopy(s)
                                                                        : cirrus_bitblt_videotovideo_copy(s);
-    if (ret) cirrus_bitblt_reset(s);
+    if (ret == 1) cirrus_bitblt_reset(s);
     return ret;
 }
 
 static void cirrus_bitblt_start(CirrusVGAState* s) {
+    CL_DMA_WAIT(1);   // (auto start: GR2A written)
     s->blits++;
     s->vga.gr[0x31] |= CIRRUS_BLT_BUSY;
     s->cirrus_blt_width = (s->vga.gr[0x20] | (s->vga.gr[0x21] << 8)) + 1;
@@ -710,6 +771,7 @@ static void cirrus_vga_write_palette(CirrusVGAState* c, int reg_value) {
 /* ports 3CE/3CF: the graphics controller */
 
 static int cirrus_vga_read_gr(CirrusVGAState* s, unsigned reg_index) {
+    if (reg_index == 0x31 && cl_dma.on) t386_cirrus_dma_poll(0);   // (the blitter's state: idle once it has ended)
     switch (reg_index) {
     case 0x00: return s->cirrus_shadow_gr0;   // background colour's low byte
     case 0x01: return s->cirrus_shadow_gr1;   // foreground's
@@ -725,6 +787,16 @@ static int cirrus_vga_read_gr(CirrusVGAState* s, unsigned reg_index) {
 }
 
 static void cirrus_vga_write_gr(CirrusVGAState* s, unsigned reg_index, int reg_value) {
+    if (reg_index == 0x31 && cl_dma.on) {
+        // auto start on or off (one system's driver writes 80h right after each start): kept, the copy goes on, still
+        // busy; a start or a reset waits for its end first
+        if (!((reg_value | s->vga.gr[0x31]) & CIRRUS_BLT_RESET) && !(reg_value & CIRRUS_BLT_START)) {
+            const unsigned st = CIRRUS_BLT_START | CIRRUS_BLT_BUSY;
+            s->vga.gr[0x31] = (reg_value & ~(st | CIRRUS_BLT_FIFOUSED)) | (s->vga.gr[0x31] & st);
+            return;
+        }
+        CL_DMA_WAIT(0);
+    }
     switch (reg_index) {
     case 0x00:
         s->s->gr[0] = s->vga.gr[0] = reg_value & gr_mask[0];
@@ -1052,12 +1124,14 @@ void t386_cirrus_ioport_write(uint32_t addr, uint32_t val) {
 
 // A size-byte write to the A0000 window (off from A0000) in a Cirrus mode: done (1), or not one (0: vga.c's)
 static inline int t386_cirrus_window_write(uint32_t off, int size, uint32_t v) {
+    if (off < 0x10000) CL_DMA_WAIT(2);   // (video memory through the banks; not the registers at B8000)
     CirrusVGAState* c = t386_cl;
     if (!c || !(c->vga.sr[0x07] & 0x01)) return 0;
     for (int i = 0; i < size; i++, v >>= 8) cirrus_window_writeb(c, off + i, v & 0xff);
     return 1;
 }
 static inline int t386_cirrus_window_read(uint32_t off, int size, uint32_t* out) {
+    if (off < 0x10000) CL_DMA_WAIT(2);
     CirrusVGAState* c = t386_cl;
     if (!c || !(c->vga.sr[0x07] & 0x01)) return 0;
     uint32_t v = 0;
@@ -1070,12 +1144,19 @@ static inline int t386_cirrus_window_read(uint32_t off, int size, uint32_t* out)
 int t386_cirrus_win_write(uint32_t off, int size, uint32_t v) { return t386_cirrus_window_write(off, size, v); }
 int t386_cirrus_win_read(uint32_t off, int size, uint32_t* out) { return t386_cirrus_window_read(off, size, out); }
 
+// BAR 0's offset off is the blitter's registers (in its last 256 bytes when SR17 says so): no wait for the copy in
+// the background there (BAR 1's registers don't wait either; GR31 written does, cirrus_vga_write_gr)
+static inline bool cl_bar0_regs(CirrusVGAState* c, uint32_t off) {
+    return off < 0x1000000 && (c->vga.sr[0x17] & 0x44) == 0x44 && ((off & c->cirrus_addr_mask) & c->linear_mmio_mask) == c->linear_mmio_mask;
+}
+
 // An access to BAR 0 or BAR 1 (physical address addr): done (true), or neither's (false)
 bool t386_cirrus_iomem_write(uint32_t addr, int size, uint32_t v) {
     CirrusVGAState* c = t386_cl;
     if (!c) return false;
     if (c->bar0 && addr - c->bar0 < 0x2000000) {
         const uint32_t off = addr - c->bar0;
+        if (cl_dma.on && !cl_bar0_regs(c, off)) t386_cirrus_dma_poll(3 + 1);   // (video memory, not the registers)
         if (off < 0x1000000) {
             for (int i = 0; i < size; i++, v >>= 8) cirrus_linear_writeb(c, off + i, v & 0xff);
         } else if (off < 0x1400000) {   // the blitter's data
@@ -1101,6 +1182,7 @@ bool t386_cirrus_iomem_read(uint32_t addr, int size, uint32_t* out) {
     uint32_t v = 0;
     if (c->bar0 && addr - c->bar0 < 0x2000000) {
         const uint32_t off = addr - c->bar0;
+        if (cl_dma.on && !cl_bar0_regs(c, off)) t386_cirrus_dma_poll(4 + 1);   // (video memory, not the registers)
         for (int i = 0; i < size; i++)
             v |= (uint32_t)(off < 0x1000000 ? cirrus_linear_readb(c, off + i) : 0xff) << (8 * i);
         *out = v;
@@ -1117,12 +1199,42 @@ bool t386_cirrus_iomem_read(uint32_t addr, int size, uint32_t* out) {
     return false;
 }
 
+extern int t386_movsio;   // (vendor/patches/0059: serial "movsio 0" for both, measuring)
 // tiny386's bulk write into BAR 0 (pc.c's iomem_write_string: the interpreter's REP MOVS): done, or not BAR 0's
 bool t386_cirrus_write_string(uint32_t addr, const uint8_t* buf, int len) {
     CirrusVGAState* c = t386_cl;
     if (!c || len <= 0) return false;
+    CL_DMA_WAIT(5);
     if (c->bar0 && addr - c->bar0 < 0x2000000) {
-        for (int i = 0; i < len; i++) t386_cirrus_iomem_write(addr + i, 1, buf[i]);
+        // In bulk where it can be (REP MOVS: a game's frame, 256 KB, into an off-screen surface was ~3% of core 1
+        // byte by byte): while the blitter waits for the CPU's data (a system-memory-to-screen blit) into its
+        // buffer a line's part at a time, else into plain video memory. The blitter's registers in BAR 0's last
+        // 256 bytes (SR17 bits 2 and 6), the shifted and colour-expanding write modes, and the bytes after a
+        // blit's last line take the byte-by-byte way.
+        uint32_t off = addr - c->bar0;
+        for (int i = 0; i < len;) {
+            const bool mmio = (c->vga.sr[0x17] & 0x44) == 0x44;
+            if (!mmio && t386_movsio && off < 0x1400000 && c->cirrus_srcptr != c->cirrus_srcptr_end) {
+                int n = (int)(c->cirrus_srcptr_end - c->cirrus_srcptr);
+                if (n > len - i) n = len - i;
+                memcpy(c->cirrus_srcptr, buf + i, n);
+                c->cirrus_srcptr += n;
+                i += n, off += n;
+                if (c->cirrus_srcptr >= c->cirrus_srcptr_end) cirrus_bitblt_cputovideo_next(c);
+            } else if (!mmio && t386_movsio && off < 0x1000000 && c->cirrus_srcptr == c->cirrus_srcptr_end &&
+                       !(c->vga.gr[0x0b] & 0x16) &&
+                       ((off & c->cirrus_addr_mask) + (uint32_t)(len - i) - 1 <= c->cirrus_addr_mask)) {
+                // plain video memory (no address shift, no colour expansion): all of the rest at once, as
+                // cirrus_vram_writeb's plain case byte by byte (a game's frame into an off-screen surface)
+                const uint32_t o = off & c->cirrus_addr_mask;
+                memcpy(c->vga.vram_ptr + o, buf + i, len - i);
+                t386_vram_mark(o, len - i);
+                off += len - i, i = len;
+            } else {
+                t386_cirrus_iomem_write(c->bar0 + off, 1, buf[i]);
+                i++, off++;
+            }
+        }
         return true;
     }
     if (addr - 0xa0000 < 0x20000 && (c->vga.sr[0x07] & 0x01)) {
@@ -1281,4 +1393,17 @@ int t386_cirrus_report(char* buf, int size) {
                     t386_lfb_size >> 10, t386_lfb_wblock ? ", writes held" : "", c->blits, cirrus_fast_rows,
                     (c->vga.sr[0x12] & 1) ? "on" : "off", c->hw_cursor_x, c->hw_cursor_y, ext ? "mode" : "VGA",
                     ext ? m.w : 0, ext ? m.h : 0, ext ? m.bpp : 0, ext ? m.start : 0, ext ? m.pitch : 0);
+}
+
+// The blitter's copies in the background in a line (serial "S", after the card's): how many, waited for by what,
+// and the copies not done so by why (cl_dma_try)
+int t386_cirrus_dma_report(char* buf, int size) {
+    return snprintf(buf, size,
+                    "cirrus copies in the background %u (%u KB), waited for %u (GR31 %u, start %u, window %u, write %u, "
+                    "read %u, string %u), found running %u; not: small %u, not one piece %u, unaligned %u, overlap %u, "
+                    "off %u, refused %u",
+                    t386_cl_dma_why[0], t386_cl_dma_kb, t386_cl_dma_waits, t386_cl_dma_wait_by[0], t386_cl_dma_wait_by[1],
+                    t386_cl_dma_wait_by[2], t386_cl_dma_wait_by[3], t386_cl_dma_wait_by[4], t386_cl_dma_wait_by[5],
+                    t386_cl_dma_open, t386_cl_dma_why[1], t386_cl_dma_why[2], t386_cl_dma_why[3], t386_cl_dma_why[4],
+                    t386_cl_dma_why[5], t386_cl_dma_why[6]);
 }

@@ -55,6 +55,10 @@ static void wifi_enable(bool on) {
   if (on == (g_wifi != WIFI_DISABLED)) return;
   if (on) {
     if (!g_wifi_ready) {
+      // the translator's jump cache out of internal RAM first (it is there while Wi-Fi has not been started)
+      pc_hold(true);
+      t386_ijc_to_psram();
+      pc_hold(false);
       // (start_guard.h) with too little of it Wi-Fi's driver stops as it starts, and the Tab5 restarts
       const unsigned dma = heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
       if (dma < WIFI_NEEDS) {

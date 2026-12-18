@@ -143,6 +143,11 @@ Scroll Lock opens the settings panel.
 **The touch screen** is a touchpad for the PC's mouse: slide to move, tap to click, tap with two fingers for the
 right button, tap and touch again to drag. DOS programs need a mouse driver (CTMOUSE, which FreeDOS loads).
 
+**The Tab5 as a joystick** (settings panel, "Joystick"): a game port with one stick and two buttons. Tilting the
+Tab5 moves the stick; touching the left half of the PC's picture presses the first button, the right half the
+second. The touchpad is off meanwhile. The stick's centre is how the Tab5 is held when the joystick is switched on
+or the settings panel closes; a touch with three fingers sets it again.
+
 **The side panels** beside the PC's picture, as on a PC's case: on the left **POWER** (hold it a second: the PC is
 off; tap it: on again, starting afresh; the PC also goes off when its system powers it off, e.g. FreeDOS's
 `FDAPM POWEROFF`), **RESET** (hold it a second), **PAUSE** (the PC's picture dims and stays still, the sound
@@ -228,7 +233,7 @@ today's web needs HTTPS, which these programs don't do.
 
 **The settings panel** (swipe down from the top edge, Sym + Esc, or Scroll Lock; Done or Esc closes it): pause or
 reset the PC (reset asks for a second tap), Wi-Fi for copying files and the network list, brightness, volume, the
-touchpad's speed, the side panels on or off (off: the margins are black and part of the touchpad; the picture is
+touchpad's speed, the joystick on or off, the side panels on or off (off: the margins are black and part of the touchpad; the picture is
 always 4:3, as on a monitor, text and 320 x 200 graphics stretched to the full height), and the machine to start or install
 ([More machines](#more-machines-dos-and-linux-side-by-side)). The top right shows the battery. While the panel is open the PC keeps running.
 
@@ -284,11 +289,13 @@ card's mode and the blits done.
 saves the PC's screen (`--panel`: the Tab5's). Commands are listed at the top of `firmware/tab5_386/tab5_386.ino`
 (e.g. `wifi on`, `vol <0-255>`, `reset`, `type <text>`; `\n` is Enter, `\e` Esc, `\xHH` the key with HID code HH,
 `\a` the next key with Alt, `\w` a 0.2 s pause). Some switch parts of the emulator off, to see whether a
-problem lies there: `jit 0|1` (the translator), `jit dir 0|1`, `jit grp 0|1|2`, `jit grpu 0|1|2`, `jit flrelax 0-4`,
-`jit rvc 0|1`, `jit invlpg 0|1`, `jit reval 0|1`, `jit keep 0|1|2`, `jit live 0|1`, `jit vgain 0|1`, `jit segc 0|1`,
+problem lies there: `jit 0|1` (the translator), `jit dir 0|1`, `jit grp 0|1|2`, `jit grpu 0|1|2`, `jit flrelax 0-5`, `jit flcf 0-4`,
+`jit rvc 0|1`, `jit invlpg 0|1`, `jit reval 0|1`, `jit keep 0|1|2|3`, `jit kpte 0|1`, `jit vic 0|1`, `jit safew 0|1`,
+`jit nsflat 0|1`, `jit short 0|1`, `jit ctagrmw 0|1`, `jit x87ff 0|1`, `jit x87fi 0|1`, `jit live 0|1`, `jit vgain 0|1`, `jit segc 0|1`,
 `jit farfast 0|1`, `jit known 0|1`, `desc 0|1` (speed-ups of the translator and the CPU, each on by default: see
 `firmware/tab5_386/src/t386_jit.h` and `t386_fast.h`), `cirrus fastcopy 0|1` (the Cirrus blitter's plain copies a
-row at a time), `pd 0|1` (the fast path's pre-decoded blocks), `steps auto [<us>]` or `steps <n>` (the devices
+row at a time), `cirrus dma 0|1` (its large copies in the background), `movsio 0|1` (`REP MOVS` into video memory in
+bulk), `pd 0|1` (the fast path's pre-decoded blocks), `steps auto [<us>]` or `steps <n>` (the devices
 are polled between runs of instructions that last about us microseconds, 1500 by default, or of at most n
 instructions), `pit drop 0|1` (timer ticks missed while the PC was held up are dropped, the default, or raised
 afterwards; `pit` shows how many were dropped).

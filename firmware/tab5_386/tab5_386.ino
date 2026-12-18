@@ -24,6 +24,7 @@
 //                  | clock tz <POSIX TZ> (the time zone for local time: screenshots' names, file dates)
 //                  | sdbench (the SD card's raw read speed; reads only) | loads (the files loaded at the PC's start and
 //                  how long they took)
+//                  | joy [0|1|centre|range <degrees>] (the Tab5 as the PC's joystick: joystick.h)
 //                  | d32 [1|0] (programs with DOS/4GW started under DOS/32A, until the next start; alone: what happened
 //                  to the last one)
 #include <M5Unified.h>
@@ -39,6 +40,8 @@
 extern "C" {
 extern int t386_desc_fast;
 extern uint32_t t386_halt_steps;
+extern int t386_movsio;
+void t386_cirrus_dma_poll(int wait);
 extern int t386_jit_hot;
 extern uint32_t t386_disk_cmds, t386_disk_sectors, t386_disk_hits, t386_disk_retries, t386_disk_prefetched;
 extern uint64_t t386_disk_us;
@@ -62,7 +65,13 @@ void t386_jit_hold_on(void);
 void t386_jit_hold_off(void);
 void t386_trace_bad(void (*out)(const char*));
 void t386_jit_inv_report(char* buf, int len);
+void t386_jit_xbench_report(char* buf, int len);
+extern volatile int t386_jit_xbench;
+void t386_jit_watch_report(char* buf, int len);
 void t386_jit_code_report(uint32_t lin, void (*out)(const char*));
+#ifdef JIT_CALLCOUNT
+void t386_jit_cc_report(void (*out)(const char*));
+#endif
 void t386_jit_sizes_report(void (*out)(const char*));
 void t386_jit_ops_report(char* buf, int len);
 void t386_fast_ops_report(char* buf, int len);
@@ -89,6 +98,9 @@ extern int t386_ne2000_irq;
 extern "C" int t386_cirrus_wanted;   // (t386_cirrus.h: [pc] vga = cirrus)
 extern "C" int t386_cirrus_ini(const char* section, const char* name, const char* value);
 extern "C" int t386_cirrus_report(char* buf, int size);
+extern "C" int t386_cirrus_dma_report(char* buf, int size);
+extern "C" int t386_uticks_fast;   // (src/host.c; serial "ufast")
+extern "C" uint32_t t386_uticks_n, t386_uticks_sync, t386_uticks_bad;
 int t386_d32_ini(const char* section, const char* name, const char* value);   // (t386_d32.h: a line of the ini
 extern int t386_d32_mode;                                                    // file; 0 off, 1 on)
 }
@@ -103,6 +115,34 @@ static int64_t g_frame_us = 33333;                 // screen refresh: ~30 fps (s
 
 static PC* g_pc = nullptr;
 static uint16_t* g_emu_fb = nullptr;
+// Serial "hot N" (experiment): what goes into internal RAM instead of PSRAM at the next start of a machine, Wi-Fi
+// then left off (its memory is what this uses). Internal RAM needs no second-level cache: what is there leaves the
+// cache to the rest. 1 = the native picture's buffer, 320 x 200 only (larger modes: tiny386's renderer),
+// 2 = the translator's indirect jump cache, 4 = its page tables of blocks, 8 = nothing; 16 = count the blocks of code
+// translated before; 32, 64, 96 = 232 (the old fixed share), 160, 144 bytes of code cache a block of the translator's
+// table instead of what its blocks take
+// 128 = the VBE modes' buffer for 720 x 480 at most, 256 = 0.5 MB of PSRAM left free by the translator instead of
+// 1.5 MB (measurements: what more memory for the translator is worth)
+// 512 = the buffer of the modes larger than 720 x 480 not lent to the translator (native_render)
+// 1024 = tiny386's picture in a buffer of its own (0.69 MB), as it was before
+// 2048 = the translator's jump cache in PSRAM also when Wi-Fi is off (t386_ijc_internal)
+// (Wi-Fi not left off for these). Kept over restarts, not over power off.
+RTC_NOINIT_ATTR static uint32_t g_hot_rtc, g_hot_magic;
+extern "C" int t386_hot;
+extern "C" int t386_jit_seen;
+extern "C" int t386_jit_per_block;
+extern "C" long t386_jit_again(int which);
+extern "C" void t386_jit_seen_reset(void);
+extern "C" uint8_t* t386_lend_mem;   // (t386_i386.c: native_render)
+extern "C" size_t t386_lend_size;
+extern "C" int t386_lend_state;
+extern "C" volatile int t386_lend_want;
+extern "C" bool t386_nat_big;
+// (t386_i386.c) The translator's jump cache is in internal RAM while Wi-Fi has not been started: the Tab5 started
+// with Wi-Fi off (setup). wifi_enable moves it to PSRAM before Wi-Fi's driver starts.
+extern "C" int t386_ijc_internal;
+extern "C" bool t386_ijc_to_psram(void);
+extern "C" int t386_ijc_where(void);
 static uint8_t* g_vga_shadow = nullptr;            // a copy of the video memory, which each refresh reads
 static size_t g_vga_shadow_size = 0;               // (its first 256 KB: the VGA's; VBE modes are drawn natively)
 static uint16_t* g_panel_fb = nullptr;
@@ -412,6 +452,11 @@ static int g_native_w = NATIVE_W, g_native_h = NATIVE_H;   // its size
 static uint8_t g_native_dirty[NATIVE_VBE_H];
 static T386Native g_native = {};   // what is on the panel (w 0: tiny386's whole picture is)
 static bool g_native_on = true;    // serial native 0|1: tiny386's renderer for every mode instead
+// tiny386's picture and the native renderer's are drawn into the same memory (g_emu_fb is g_native_fb: setup; one
+// of the two is on the panel at a time, and 0.69 MB more is the translator's). true: the native renderer drew into
+// it last, so tiny386's next picture starts from black and is drawn in full (refresh).
+static bool g_fb_native = false;
+static int g_dispx = 0;   // serial disp N (experiment): 1 = lines converted but not scaled onto the panel, 2 = no refresh, 3 = every second one
 
 // The PC's picture as the panel shows it, at its own size (screenshot.h): the native renderer's when it drew the
 // panel last (a graphics mode), else tiny386's, centred in its frame buffer (a text mode: the characters' dots)
@@ -425,6 +470,37 @@ static bool pc_picture(const uint16_t** px, int* w, int* h, int* stride) {
   if (!t386_vga_picture(g_pc->vga, &pw, &ph) || pw > EMU_W || ph > EMU_H) pw = EMU_W, ph = EMU_H;
   *px = g_emu_fb + (size_t)(EMU_H - ph) / 2 * EMU_W + (EMU_W - pw) / 2, *w = pw, *h = ph, *stride = EMU_W;
   return true;
+}
+
+// t386_vga_render_native into g_native_fb. The buffer's part beyond 720 x 480 pixels is the translator's while no
+// larger mode is on (t386_i386.c, t386_lend_state; 0.88 MB more for it: a big protected-mode system at 640 x 480 starts programs 4%
+// sooner): a larger mode takes it, or asks for it back, which the translator answers between two steps of the PC
+// (the picture stays as it is until then: -1), and a mode that fits or tiny386's picture lets go of it.
+static int native_render(T386Native& n) {
+  if (!t386_lend_mem)
+    return t386_vga_render_native(g_pc->vga, g_native_fb, g_native_dirty, g_native_w, g_native_h, g_native.w == 0, &n);
+  bool mine = __atomic_load_n(&t386_lend_state, __ATOMIC_SEQ_CST) == 2;
+  for (;;) {
+    const bool ok = t386_vga_render_native(g_pc->vga, g_native_fb, g_native_dirty, mine ? g_native_w : NATIVE_W,
+                                           mine ? g_native_h : NATIVE_H, g_native.w == 0, &n);
+    if (!mine && !ok && t386_nat_big) {
+      int nobody = 0;
+      if (!__atomic_compare_exchange_n(&t386_lend_state, &nobody, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        t386_lend_want = 1;
+        return -1;
+      }
+      t386_lend_want = 0;
+      mine = true;
+      g_native.w = 0;   // (every line again: the buffer held other things)
+      continue;
+    }
+    t386_lend_want = 0;
+    if (mine && (!ok || (n.w <= NATIVE_W && n.h <= NATIVE_H))) {
+      if (!ok && g_native.w) g_native.w = 0, g_bands_valid = false;   // (as refresh does for tiny386's picture)
+      __atomic_store_n(&t386_lend_state, 0, __ATOMIC_SEQ_CST);
+    }
+    return ok;
+  }
 }
 
 // The panel brought up to date with what t386_vga_render_native drew (n: its picture)
@@ -566,6 +642,9 @@ static void print_stats() {
       char cl[400];
       t386_cirrus_report(cl, sizeof cl);
       Serial.println(cl);
+      char cd[600];
+      t386_cirrus_dma_report(cd, sizeof cd);
+      Serial.println(cd);
     }
     static uint32_t last_sc, last_scyc;
     Serial.printf("code sync: %.0f/s, %.1f%% of core 1\n", (t386_sync_calls - last_sc) / dt,
@@ -610,11 +689,12 @@ static void print_stats() {
 // The emulated screen (or the panel's portrait frame buffer) as raw RGB565 (little endian), after a header line
 // "FB <w> <h> <bytes>".
 static void dump_screen(bool panel) {
-  const int w = panel ? FB_W : EMU_W, h = panel ? FB_H : EMU_H;
+  const bool nat = !panel && g_native.w && g_native_fb;   // (the native renderer's picture: its own size)
+  const int w = panel ? FB_W : nat ? g_native.w : EMU_W, h = panel ? FB_H : nat ? g_native.h : EMU_H;
   const size_t n = (size_t)w * h * 2;
   // the panel's buffer (the PPA writes it, not the CPU) through PSRAM's uncached alias
   const uint8_t* p = panel ? (const uint8_t*)((uintptr_t)g_panel_fb + SOC_NON_CACHEABLE_OFFSET)
-                           : (const uint8_t*)g_emu_fb;
+                           : nat ? (const uint8_t*)g_native_fb : (const uint8_t*)g_emu_fb;
   Serial.setTxTimeoutMs(200);   // wait for the host instead of dropping bytes
   const uint32_t sum0 = t386_mix(0x811C9DC5u, p, n);
   Serial.printf("FB %d %d %u\n", w, h, (unsigned)n);
@@ -645,7 +725,9 @@ static void handle_serial() {
     }
     if (line.isEmpty()) continue;
     if (line == "S") {
+      Serial.setTxTimeoutMs(100);   // (wait for the host: its lines came cut short)
       print_stats();
+      Serial.setTxTimeoutMs(0);
     } else if (line == "F" || line == "P") {
       dump_screen(line == "P");
     } else if (line == "text") {   // the screen's text, if it shows text ("TEXT" lines)
@@ -679,10 +761,11 @@ static void handle_serial() {
       char buf[600];
       t386_fast_ops_report(buf, sizeof(buf));
       Serial.print(buf);
-    } else if (line == "jit inv" || line == "jit ops") {   // the last invalidated translations; the opcodes run in place
+    } else if (line == "jit inv" || line == "jit ops" || line == "jit watch") {   // the last invalidated translations; the opcodes run in place
       static char* buf = (char*)heap_caps_malloc(4200, MALLOC_CAP_SPIRAM);   // (internal RAM: WiFi's)
       if (!buf) return;
       if (line == "jit inv") t386_jit_inv_report(buf, 4200);
+      else if (line == "jit watch") t386_jit_watch_report(buf, 4200);
       else t386_jit_ops_report(buf, 4200);
       for (char* p = buf; *p; ) {   // a line at a time: the USB serial drops what doesn't fit its buffer
         char* e = strchr(p, '\n');
@@ -703,9 +786,9 @@ static void handle_serial() {
 #endif
 #ifdef T386_FPU_STATS
     } else if (line == "fpu") {   // the x87 instructions translated code ran, the helpers' quick ways (t386_jit.h)
-      static char* buf = (char*)heap_caps_malloc(2000, MALLOC_CAP_SPIRAM);
+      static char* buf = (char*)heap_caps_malloc(4000, MALLOC_CAP_SPIRAM);
       if (!buf) return;
-      t386_fpu_report(buf, 2000);
+      t386_fpu_report(buf, 4000);
       for (char* p = buf; *p; ) {
         char* e = strchr(p, '\n');
         if (e) *e = 0;
@@ -729,17 +812,60 @@ static void handle_serial() {
       long pc_len, pc_used = t386_pcmalloc_used(&pc_len);
       Serial.printf("device state (pcmalloc, 640K-768K): %ld of %ld bytes used\n", pc_used, pc_len);
       Serial.printf("raw access: the last image mapped in %u ms\n", (unsigned)g_runs_ms);
-    } else if (line == "sdbench") {   // the card's raw read speed (src/t386_ide.c; reads only)
-      static char buf[900];
-      t386_card_bench(buf, sizeof(buf));
-      for (char* p = buf; *p; ) {
-        char* e = strstr(p, "; ");
-        if (e) *e = 0;
-        Serial.println(p);
-        delay(3);
-        if (!e) break;
-        p = e + 2;
+    } else if (line == "psram") {   // what holds PSRAM: its pieces of 32 KB and more, the rest summed
+      struct Walk { struct { void* p; uint32_t n; bool used; } big[96]; int nbig; uint32_t small_used, small_n, free_n, free_bytes, used_bytes; };
+      static Walk* w = (Walk*)heap_caps_malloc(sizeof(Walk), MALLOC_CAP_SPIRAM);
+      if (w) {
+        memset(w, 0, sizeof(*w));
+        heap_caps_walk(MALLOC_CAP_SPIRAM, [](walker_heap_into_t, walker_block_info_t b, void* u) {
+          Walk* w = (Walk*)u;
+          if (b.used) w->used_bytes += b.size; else w->free_bytes += b.size, w->free_n++;
+          if (b.size >= 32768 && w->nbig < 96) w->big[w->nbig++] = {b.ptr, (uint32_t)b.size, b.used};
+          else if (b.used) w->small_used += b.size, w->small_n++;
+          return true;
+        }, w);
+        Serial.printf("psram: %u used, %u free in %u pieces (largest %u); %u bytes in %u used pieces under 32 KB\n", (unsigned)w->used_bytes,
+                      (unsigned)w->free_bytes, (unsigned)w->free_n, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+                      (unsigned)w->small_used, (unsigned)w->small_n);
+        for (int i = 0; i < w->nbig; i++) Serial.printf("psram: %p %9u %s\n", w->big[i].p, (unsigned)w->big[i].n, w->big[i].used ? "used" : "free");
+        Serial.printf("psram: guest RAM %p + %u, picture %p, native picture %p (%d x %d), VGA shadow %p + %u, translator %p + %ld\n",
+                      g_pc ? g_pc->phys_mem : nullptr, g_pc ? (unsigned)g_pc->phys_mem_size : 0, g_emu_fb, g_native_fb, g_native_w, g_native_h,
+                      g_vga_shadow, (unsigned)g_vga_shadow_size, (void*)t386_jit_again(5), t386_jit_again(6));
       }
+    } else if (line.startsWith("ufast")) {   // ufast [0|1]: the emulator's clock from the cycle counter (src/host.c)
+      if (line.length() > 6) t386_uticks_fast = line.substring(6).toInt();
+      Serial.printf("ufast %d: %u clock reads on core 1, %u of them the timer's, %u disagreements\n", t386_uticks_fast,
+                    (unsigned)t386_uticks_n, (unsigned)t386_uticks_sync, (unsigned)t386_uticks_bad);
+    } else if (line.startsWith("hot")) {   // hot [N]: see g_hot_rtc
+      if (line == "hot z") t386_jit_seen_reset();   // (bit 16's count from here)
+      else if (line.length() > 4) g_hot_rtc = line.substring(4).toInt(), g_hot_magic = 0x484F5421;
+      Serial.printf("hot: %d now, %lu at the next start; internal RAM free %u, largest block %u\n", t386_hot,
+                    (unsigned long)(g_hot_magic == 0x484F5421 ? g_hot_rtc : 0), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+      Serial.printf("hot: the translator's table holds %ld blocks, one per %ld bytes of code cache (changed %ld times)%s\n",
+                    t386_jit_again(4), t386_jit_again(2), t386_jit_again(3),
+                    t386_jit_again(7) ? ", its links in the larger modes' buffer" : "");
+      Serial.printf("hot: %ld links (%ld per 16 blocks), %ld in use\n", t386_jit_again(9), t386_jit_again(8), t386_jit_again(10));
+      Serial.printf("hot: the translator's jump cache is in %s\n", t386_ijc_where() ? "internal RAM (Wi-Fi not started)" : "PSRAM");
+      if (t386_jit_seen)
+        Serial.printf("hot: %ld blocks translated, %ld of them of code translated before\n", t386_jit_again(0), t386_jit_again(1));
+    } else if (line.startsWith("disp ")) {
+      g_dispx = line.substring(5).toInt();
+      Serial.printf("disp %d\n", g_dispx);
+    } else if (line == "sdbench") {   // the card's raw read speed (src/t386_ide.c; reads only)
+      static char* buf;   // (not static data: see t386_ijc_internal; asked for again if PSRAM had none)
+      if (!buf) buf = (char*)ps_malloc(900);
+      if (buf) {
+        t386_card_bench(buf, 900);
+        for (char* p = buf; *p; ) {
+          char* e = strstr(p, "; ");
+          if (e) *e = 0;
+          Serial.println(p);
+          delay(3);
+          if (!e) break;
+          p = e + 2;
+        }
+      } else Serial.println("sdbench: no memory");
     } else if (line == "jit") {
       static char* buf = (char*)heap_caps_malloc(3200, MALLOC_CAP_SPIRAM);   // (internal RAM: WiFi's)
       if (!buf) return;
@@ -756,6 +882,31 @@ static void handle_serial() {
     } else if (line == "jit sizes") {   // the words of the translations made since the last time, by kind (t386_jit.h)
       t386_jit_sizes_report([](const char* l) { Serial.println(l); delay(1); });
 #endif
+#ifdef JIT_CALLCOUNT
+    } else if (line == "jit calls") {   // (JIT_CALLCOUNT builds) the calls into C from translated code (t386_jit.h)
+      t386_jit_cc_report([](const char* l) { Serial.println(l); delay(1); });
+#endif
+    } else if (line == "jit xbench" || line.startsWith("jit xbench ")) {   // the translator timed: the cache's blocks made again N rounds (t386_jit.h)
+      if (line.length() > 11) {
+        t386_jit_xbench = constrain(atoi(line.c_str() + 11), 1, 1000);
+        Serial.printf("jit xbench: %d rounds asked for\n", t386_jit_xbench);
+      } else {
+        // (from the heap: 1200 bytes of the sketch's own were enough to leave the jump cache no room in internal RAM)
+        char *buf = (char*)heap_caps_malloc(1200, MALLOC_CAP_SPIRAM);
+        if (buf) t386_jit_xbench_report(buf, 1200);
+        Serial.print(t386_jit_xbench ? "(still running)\n" : "");
+        for (char *p = buf; p && *p; ) {   // in pieces at "; " and ", ": the USB serial drops what doesn't fit its buffer
+          char *e = strstr(p, "; "), *c = strstr(p, ", "), *n = strchr(p, '\n');
+          if (!e || (c && c < e)) e = c;
+          if (!e || (n && n < e)) e = n;
+          if (!e) { Serial.println(p); break; }
+          *e = 0;
+          Serial.println(p);
+          delay(3);
+          p = e + (e == n ? 1 : 2);
+        }
+        free(buf);
+      }
     } else if (line.startsWith("jit code ")) {   // a block's x86 bytes and translated code, as hex (t386_jit.h)
       t386_jit_code_report(strtoul(line.c_str() + 9, nullptr, 16), [](const char* l) { Serial.println(l); delay(1); });
     } else if (line.startsWith("jit hot ")) {   // translate code once reached this many times (t386_jit.h)
@@ -776,10 +927,22 @@ static void handle_serial() {
       extern int t386_invlpg_page;
       t386_invlpg_page = constrain(line.substring(11).toInt(), 0, 1);
       Serial.printf("jit invlpg %d\n", t386_invlpg_page);
+    } else if (line.startsWith("jit kpte ")) {   // kept TLB entries: only those whose own page table entry was written are walked again at a flush (1) or all of a written table's (0) (t386_fast.h)
+      extern int t386_keep_pte;
+      t386_keep_pte = constrain(line.substring(9).toInt(), 0, 1);
+      Serial.printf("jit kpte %d\n", t386_keep_pte);
     } else if (line.startsWith("jit keep ")) {   // TLB entries kept over flushes when the page tables still agree (1; 2: without walks where they are watched) or emptied (0) (t386_fast.h)
       extern int t386_ftlb_keep;
-      t386_ftlb_keep = constrain(line.substring(9).toInt(), 0, 2);
+      t386_ftlb_keep = constrain(line.substring(9).toInt(), 0, 3);
       Serial.printf("jit keep %d\n", t386_ftlb_keep);
+    } else if (line.startsWith("jit lshare ")) {   // links in the table per 16 blocks, from the next emptying on: 8-32, or 0 for what the blocks take (t386_jit.h)
+      extern int t386_jit_lshare;
+      t386_jit_lshare = constrain(line.substring(11).toInt(), 0, 32);
+      Serial.printf("jit lshare %d\n", t386_jit_lshare);
+    } else if (line.startsWith("jit vic ")) {   // a TLB entry pushed out of its slot gets a second chance (1) or not (0) (t386_fast.h)
+      extern int t386_ftlb_vic;
+      t386_ftlb_vic = constrain(line.substring(8).toInt(), 0, 1);
+      Serial.printf("jit vic %d\n", t386_ftlb_vic);
     } else if (line.startsWith("jit reval ")) {   // jump cache entries kept over TLB flushes (1) or emptied (0) (t386_jit.h)
       extern int t386_jit_reval;
       t386_jit_reval = constrain(line.substring(10).toInt(), 0, 1);
@@ -791,10 +954,37 @@ static void handle_serial() {
     } else if (line.startsWith("desc ")) {   // descriptor reads in one step (tiny386's read_desc; a switch, for measuring)
       t386_desc_fast = line.substring(5).toInt() != 0;
       Serial.printf("desc %d\n", t386_desc_fast);
+    } else if (line == "movsio 0" || line == "movsio 1") {   // REP MOVS into video memory in bulk (vendor/patches/0059)
+      t386_movsio = line.endsWith("1");
+      Serial.printf("movsio %d\n", t386_movsio);
+    } else if (line == "cirrus dma 0" || line == "cirrus dma 1") {   // the blitter's large copies in the background (t386_cirrus.h)
+      extern int t386_cirrus_dma;
+      t386_cirrus_dma = line.endsWith("1");
+      Serial.printf("cirrus dma %d\n", t386_cirrus_dma);
     } else if (line.startsWith("cirrus fastcopy ")) {   // the Cirrus blitter's plain copy a row at a time (t386_cirrus.h)
       extern int t386_cirrus_fastcopy;
       t386_cirrus_fastcopy = line.substring(16).toInt() != 0;
       Serial.printf("cirrus fastcopy %d\n", t386_cirrus_fastcopy);
+    } else if (line.startsWith("jit ctagrmw ")) {   // paged read-modify-writes beside translated code in translated code (t386_jit.h)
+      extern int t386_jit_ctagrmw;
+      t386_jit_ctagrmw = line.substring(12).toInt() != 0;
+      Serial.printf("jit ctagrmw %d\n", t386_jit_ctagrmw);
+    } else if (line.startsWith("jit short ")) {   // ALU to memory with the register as it is (t386_jit.h)
+      extern int t386_jit_short;
+      t386_jit_short = line.substring(10).toInt() != 0;
+      Serial.printf("jit short %d\n", t386_jit_short);
+    } else if (line.startsWith("jit safew ")) {   // writes into code known to hit nothing, remembered by page (t386_jit.h)
+      extern int t386_jit_safew;
+      t386_jit_safew = line.substring(10).toInt() != 0;
+      Serial.printf("jit safew %d\n", t386_jit_safew);
+    } else if (line.startsWith("jit flcf ")) {   // INC/DEC and conditions at a block's start without calls into C (t386_jit.h)
+      extern int t386_jit_flcf;
+      t386_jit_flcf = line.substring(9).toInt();
+      Serial.printf("jit flcf %d\n", t386_jit_flcf);
+    } else if (line.startsWith("jit nsflat ")) {   // flat blocks don't check DS / ES for null selectors on entry (t386_jit.h)
+      extern int t386_jit_nsflat;
+      t386_jit_nsflat = line.substring(11).toInt() != 0;
+      Serial.printf("jit nsflat %d\n", t386_jit_nsflat);
     } else if (line.startsWith("jit farfast ")) {   // far CALL / RETF at the same level without tiny386's pmcall / pmret (t386_jit.h)
       extern int t386_jit_farfast;
       t386_jit_farfast = line.substring(12).toInt() != 0;
@@ -817,7 +1007,7 @@ static void handle_serial() {
       Serial.printf("jit grp %d\n", t386_jit_grp);
     } else if (line.startsWith("jit flrelax ")) {   // arithmetic flags at exits only a fault takes: exact (0), not
       extern int t386_jit_flrelax;                   // kept for reads (1), nor for plain stores (2) (t386_jit.h)
-      t386_jit_flrelax = constrain(line.substring(12).toInt(), 0, 4);   // (3: 2 without paging too; 4: no store into a block that overwrites them)
+      t386_jit_flrelax = constrain(line.substring(12).toInt(), 0, 5);   // (3: 2 without paging too; 4: no store into a block that overwrites them; 5: read-modify-writes as plain stores)
       Serial.printf("jit flrelax %d\n", t386_jit_flrelax);
     } else if (line.startsWith("jit live ")) {   // rewritten operands read at their known host address (1) or
       extern int t386_jit_live;                  // through the RAM base register (0) (t386_jit.h)
@@ -839,6 +1029,14 @@ static void handle_serial() {
       if (line.length() > 4) t386_d32_mode = line.substring(4).toInt() != 0;
       Serial.printf("d32 %d: %u loaders met, %u swapped; last: %s\n", t386_d32_mode, (unsigned)t386_d32_seen,
                     (unsigned)t386_d32_swaps, t386_d32_last);
+    } else if (line == "jit x87fi 0" || line == "jit x87fi 1") {   // FIADD.. m32 inline, FLD/FSTP m80 by helpers (t386_jit.h)
+      extern int t386_jit_x87fi;
+      t386_jit_x87fi = line.endsWith("1");
+      Serial.printf("jit x87fi %d\n", t386_jit_x87fi);
+    } else if (line == "jit x87ff 0" || line == "jit x87ff 1") {   // x87 runs' results checked once by the FPU's flags (t386_jit.h)
+      extern int t386_jit_x87ff;
+      t386_jit_x87ff = line.endsWith("1");
+      Serial.printf("jit x87ff %d\n", t386_jit_x87ff);
     } else if (line == "jit x87fast 0" || line == "jit x87fast 1") {   // x87 runs in host registers off or on (t386_jit.h)
       extern int t386_jit_x87fast;
       t386_jit_x87fast = line.endsWith("1");
@@ -856,9 +1054,12 @@ static void handle_serial() {
       t386_jit_xlink = line.substring(10).toInt();
       Serial.printf("xlink %d\n", t386_jit_xlink);
     } else if (line == "pd") {   // the fast path's pre-decoded blocks (t386_fast_pd.h)
-      static char buf[1200];
-      t386_pd_report(buf, sizeof(buf));
-      Serial.print(buf);
+      static char* buf;   // (not static data: see t386_ijc_internal; asked for again if PSRAM had none)
+      if (!buf) buf = (char*)ps_malloc(1200);
+      if (buf) {
+        t386_pd_report(buf, 1200);
+        Serial.print(buf);
+      } else Serial.println("pd: no memory");
     } else if (line == "pd 0" || line == "pd 1") {   // pre-decoding off or on
       t386_pd_enabled = line == "pd 1";
       Serial.printf("pd %s\n", t386_pd_enabled ? "on" : "off");
@@ -942,6 +1143,19 @@ static void handle_serial() {
       Serial.printf("pit: %.1f Hz; missed ticks are %s; %u dropped, %.1f ms of the guest's clock\n",
                     1193182.0 / (count ? count : 0x10000), pit_drop_missed ? "dropped" : "raised afterwards",
                     (unsigned)pit_dropped, pit_dropped_time / 1193.182);
+    } else if (line == "joy" || line.startsWith("joy ")) {   // joy [0|1|centre|range <degrees>]: the tilt joystick (joystick.h)
+      const String arg = line.substring(3);
+      if (arg == " 0" || arg == " 1") {
+        joy_set(arg == " 1");
+        g_prefs.putBool("joy", g_joy_on);
+      } else if (arg == " centre") {
+        g_joy_centre = true;
+        delay(30);
+      } else if (arg.startsWith(" range ")) {
+        g_joy_range = constrain(arg.substring(7).toFloat(), 5.0f, 60.0f);
+        g_prefs.putFloat("joyrange", g_joy_range);
+      }
+      joy_report();
     } else if (line.startsWith("mouse ")) {   // touchpad speed: PS/2 counts per pixel of finger movement
       g_mouse_gain = constrain(line.substring(6).toFloat(), 0.1f, 8.0f);
       Serial.printf("mouse gain %.2f\n", g_mouse_gain);
@@ -1085,18 +1299,22 @@ static void display_task(void*) {
   // the PC's picture onto the panel where it changed (native modes by their changed lines, others by bands)
   auto refresh = [&](int64_t now) {
     if (g_shot_hold) return;   // (a screenshot is being saved from the picture: screenshot.h)
+    static unsigned disp_n;
+    if (g_dispx == 2 || (g_dispx == 3 && (++disp_n & 1))) return;
 #if T386_JIT_HOLD == 2
     JitHold whole;   // (the whole refresh, its PSRAM writes too)
 #endif
     T386Native n;
-    if (g_native_on && g_native_fb &&
-        t386_vga_render_native(g_pc->vga, g_native_fb, g_native_dirty, g_native_w, g_native_h, g_native.w == 0, &n)) {
+    const int native = g_native_on && g_native_fb ? native_render(n) : 0;
+    if (native < 0) return;   // (a larger mode, its buffer not back from the translator yet)
+    if (native) {
+      g_fb_native = true;
       // (the renderer fingerprints the lines itself: no whole-frame fingerprint first; its time counts as the
       // check's, and the conversion of the lines that changed with it)
       const int64_t t1 = esp_timer_get_time();
       g_stats.hash_us += t1 - now;
       if (n.changed) {
-        show_native(n);
+        if (g_dispx != 1) show_native(n);
         g_stats.refresh_us += esp_timer_get_time() - t1;
       } else {
         ++g_stats.skipped;
@@ -1106,14 +1324,20 @@ static void display_task(void*) {
       const uint32_t hash = t386_vga_frame_hash(g_pc->vga);
       const int64_t t1 = esp_timer_get_time();
       g_stats.hash_us += t1 - now;
-      if (hash != last_hash) {   // only when the picture changed
+      const bool over = g_fb_native && g_emu_fb == g_native_fb;   // (the native renderer's picture is in its buffer)
+      if (hash != last_hash || over) {   // only when the picture changed
         last_hash = hash;
         if (g_native.w) {   // from a native picture to tiny386's: all of it again (it covers the margins)
           g_native.w = 0;
           g_bands_valid = false;
         }
+        if (over) {
+          memset(g_emu_fb, 0, (size_t)EMU_W * EMU_H * 2);
+          g_bands_valid = false;
+        }
+        g_fb_native = false;
         t386_vga_snapshot(g_pc->vga, g_vga_shadow, g_vga_shadow_size);
-        vga_refresh(g_pc->vga, redraw, nullptr, g_pc->full_update != 0);
+        vga_refresh(g_pc->vga, redraw, nullptr, g_pc->full_update != 0 || over);
         if (g_pc->full_update == 2) g_pc->full_update = 0;
         g_stats.refresh_us += esp_timer_get_time() - t1;
       } else {
@@ -1128,6 +1352,8 @@ static void display_task(void*) {
   if (g_setup_needed) {   // nothing on the card yet: Wi-Fi on, and the panel's Install DOS / Install Linux
     if (!g_guard_wifi) wifi_enable(true);
     panel_open();
+  } else if (t386_hot & 15) {   // (serial "hot": Wi-Fi's memory is in use)
+    Serial.println("hot: Wi-Fi left off");
   } else if (g_prefs.getBool("wifi", false) || g_prefs.getBool("wifiback", false)) {   // WiFi on as last chosen
     g_prefs.remove("wifiback");   // (net.h, wifi_choose), or restarted with it on (web.h, restart_tab5): on again
     if (!g_guard_wifi) wifi_enable(true);   // (start_guard.h: not after crashes in a row)
@@ -1414,6 +1640,9 @@ static void panel_free_second_fb(lgfx::Panel_DSI* panel) {
 void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
+  t386_hot = g_hot_magic == 0x484F5421 ? (int)g_hot_rtc : 0;   // (serial "hot")
+  t386_jit_seen = (t386_hot & 16) != 0;   // (bit 16: count the blocks of code translated before)
+  { static const int per[4] = { 0, 232, 160, 144 }; t386_jit_per_block = per[t386_hot >> 5 & 3]; }   // (bits 32, 64)
   if (const int e = t386_xip_begin()) {   // (src/xip.h: before anything of the emulator runs)
     for (;;) { Serial.printf("the emulator's code could not be set up in PSRAM (%d)\n", e); delay(2000); }
   }
@@ -1435,15 +1664,15 @@ void setup() {
   g_rot = kbd_present_at_boot() ? 3 : 1;   // docked in the keyboard, the Tab5 is upside down
   M5.Display.setRotation(g_rot);
   g_brightness = g_prefs.getUChar("bri", 160);
+  t386_ijc_internal = !g_prefs.getBool("wifi", false) && !g_prefs.getBool("wifiback", false);   // (Wi-Fi not wanted)
   M5.Display.setBrightness(g_brightness);
 
   auto* panel = static_cast<lgfx::Panel_DSI*>(M5.Display.getPanel());
   g_panel_fb = panel ? (uint16_t*)panel->config_detail().buffer : nullptr;
   if (panel) panel_free_second_fb(panel);
-  g_emu_fb = (uint16_t*)heap_caps_aligned_calloc(128, 1, (size_t)EMU_W * EMU_H * 2, MALLOC_CAP_SPIRAM);
   ppa_client_config_t pc = {};
   pc.oper_type = PPA_OPERATION_SRM;
-  if (!g_panel_fb || !g_emu_fb || ppa_register_client(&pc, &g_ppa) != ESP_OK) {
+  if (!g_panel_fb || ppa_register_client(&pc, &g_ppa) != ESP_OK) {
     show_status("Hardware setup failed", "panel frame buffer / PPA / memory");
     for (;;) delay(1000);
   }
@@ -1452,6 +1681,8 @@ void setup() {
   ui_setup();
   side_setup();
   g_mouse_gain = g_prefs.getFloat("mouse", 1.0f);
+  g_joy_range = g_prefs.getFloat("joyrange", 25.0f);
+  if (g_prefs.getBool("joy", false)) joy_set(true);
   g_machine = g_prefs.getString("machine", "");   // (linux_install.h)
   show_status("Tab5 PC", "Starting...");
   const bool have_sd = sd_mount();
@@ -1468,7 +1699,7 @@ void setup() {
   M5.Display.display();
   fb_sync();
   g_input = xQueueCreate(64, sizeof(InputEvent));
-  g_pc = pc_new(redraw, nullptr, (u8*)g_emu_fb, &g_conf);
+  g_pc = pc_new(redraw, nullptr, nullptr, &g_conf);   // (its picture's buffer: below, t386_vga_set_fb)
   t386_shutdown = [] { g_pc->reset_request = 1; };   // (a triple fault: the PC resets, as a board does)
   t386_lfb_hooks();
   guest_net_mac();
@@ -1477,15 +1708,37 @@ void setup() {
   t386_vga_fw_update();
   g_vga_shadow_size = min<size_t>(g_conf.vga_mem_size, 0x40000);
   g_vga_shadow = (uint8_t*)heap_caps_malloc(g_vga_shadow_size, MALLOC_CAP_SPIRAM);
-  // the VBE modes' buffer, leaving 1.5 MB for what comes after (disks, sound, network, the web page)
-  if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= NATIVE_VBE_W * NATIVE_VBE_H * 2 + (3 << 19))
-    g_native_fb = (uint16_t*)heap_caps_aligned_calloc(128, 1, NATIVE_VBE_W * NATIVE_VBE_H * 2, MALLOC_CAP_SPIRAM);
-  if (g_native_fb) {
-    g_native_w = t386_vbe_max_w = NATIVE_VBE_W;
-    g_native_h = t386_vbe_max_h = NATIVE_VBE_H;
-  } else {
-    g_native_fb = (uint16_t*)heap_caps_aligned_calloc(128, 1, NATIVE_W * NATIVE_H * 2, MALLOC_CAP_SPIRAM);
+  // The pictures' buffer: the native renderer's and tiny386's in one (g_fb_native), for 1024 x 768 if that leaves
+  // 1.5 MB for what comes after (disks, sound, network, the web page), else for 720 x 480
+  static_assert(EMU_W == NATIVE_W && EMU_H == NATIVE_H, "tiny386's picture is the first part of the native one's buffer");
+  if (t386_hot & 1) {
+    g_native_fb = (uint16_t*)heap_caps_aligned_calloc(128, 1, 320 * 200 * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    Serial.printf("hot: native buffer %p (internal free %u, largest %u)\n", g_native_fb,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    if (g_native_fb) g_native_w = 320, g_native_h = 200;
   }
+  if (g_native_fb || (t386_hot & 1024))   // (a buffer of its own for tiny386's picture)
+    g_emu_fb = (uint16_t*)heap_caps_aligned_calloc(128, 1, (size_t)EMU_W * EMU_H * 2, MALLOC_CAP_SPIRAM);
+  if (!g_native_fb) {
+    const bool vbe = !(t386_hot & 129) && heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= NATIVE_VBE_W * NATIVE_VBE_H * 2 + (3 << 19);
+    if (vbe) g_native_fb = (uint16_t*)heap_caps_aligned_calloc(128, 1, NATIVE_VBE_W * NATIVE_VBE_H * 2, MALLOC_CAP_SPIRAM);
+    if (g_native_fb) {
+      g_native_w = t386_vbe_max_w = NATIVE_VBE_W;
+      g_native_h = t386_vbe_max_h = NATIVE_VBE_H;
+      if (!(t386_hot & 512)) {   // (native_render)
+        t386_lend_mem = (uint8_t*)g_native_fb + NATIVE_W * NATIVE_H * 2;
+        t386_lend_size = (NATIVE_VBE_W * NATIVE_VBE_H - NATIVE_W * NATIVE_H) * 2;
+      }
+    } else {
+      g_native_fb = (uint16_t*)heap_caps_aligned_calloc(128, 1, NATIVE_W * NATIVE_H * 2, MALLOC_CAP_SPIRAM);
+    }
+  }
+  if (!g_emu_fb) g_emu_fb = g_native_fb;
+  if (!g_emu_fb) {
+    show_status("Hardware setup failed", "no memory for the PC's picture");
+    for (;;) delay(1000);
+  }
+  t386_vga_set_fb(g_pc->vga, (uint8_t*)g_emu_fb);
   Serial.printf("VBE modes up to %d x %d (PSRAM free %u)\n", g_native_w, g_native_h,
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   if (!g_vga_shadow) Serial.println("no memory for the video memory copy: the screen may tear");
@@ -1535,6 +1788,7 @@ void loop() {
     }
     const uint32_t halts0 = t386_halt_steps;
     pc_step(g_pc);
+    t386_cirrus_dma_poll(0);   // (the blitter's copy in the background, if it has ended: t386_cirrus.h)
     if (g_pc->shutdown_state == 8 && !g_pc_off) {   // the OS turned it off (APM): off, as by its power button
       g_pc_off = true;
       Serial.println("the PC powered off");

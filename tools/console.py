@@ -18,6 +18,7 @@ def open_port(port):
         port = ports[0]
     s = serial.Serial()
     s.port, s.baudrate, s.timeout = port, 115200, 0.2
+    s.write_timeout = 10   # (a Tab5 that does not read, as in a restart loop, must not hang a script for good)
     s.dtr = s.rts = True   # with both low, opening the port resets the P4
     s.open()
     return s

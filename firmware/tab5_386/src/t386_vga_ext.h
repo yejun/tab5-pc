@@ -134,6 +134,10 @@ static const uint8_t* nat_src(VGAState* s, uint32_t addr, uint32_t n) {
     return nat_line;
 }
 
+void t386_vga_set_fb(VGAState* s, uint8_t* fb) {
+    s->fb_dev->fb_data = fb;
+}
+
 bool t386_vga_picture(VGAState* s, int* w, int* h) {
     if (!(s->gr[0x06] & 1) && !vbe_enabled(s)) {   // text, as vga_text_refresh lays it out: every dot twice at
         // half the dot clock (SR01 bit 3: 40 columns), and all the scan lines the CRT controller shows (the last row
@@ -221,9 +225,14 @@ static struct {
     int x, y, size;
     uint32_t hash;   // its pattern and colours
 } nat_cursor;
+bool t386_nat_big;   // t386_vga_render_native drew nothing only because the mode is larger than max_w x max_h
 static bool nat_linear(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int max_h, bool force, T386Native* out,
                        int w, int h, int bpp, uint32_t start, uint32_t line_offset) {
-    if (bpp < 8 || w <= 0 || h <= 0 || w > max_w || h > max_h || h > NAT_MAX_H || (w & 7)) return false;
+    if (bpp < 8 || w <= 0 || h <= 0 || h > NAT_MAX_H || (w & 7)) return false;
+    if (w > max_w || h > max_h) {
+        t386_nat_big = true;
+        return false;
+    }
     uint32_t pal[256];
     uint32_t params = 0x811C9DC5u;
     if (bpp == 8) {
@@ -334,6 +343,7 @@ static bool nat_vbe(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int m
 bool t386_vga_render_native(VGAState* s, uint16_t* dst, uint8_t* dirty, int max_w, int max_h, bool force,
                             T386Native* out) {
     T386CirrusMode cm;
+    t386_nat_big = false;
     if (t386_cirrus_mode(&cm))   // (a Cirrus mode)
         return nat_linear(s, dst, dirty, max_w, max_h, force, out, cm.w, cm.h, cm.bpp, cm.start, cm.pitch);
     if (vbe_enabled(s) && s->gr[0x06] & 1) return nat_vbe(s, dst, dirty, max_w, max_h, force, out);

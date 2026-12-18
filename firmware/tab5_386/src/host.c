@@ -11,7 +11,51 @@
 extern const uint8_t bios_rom[], vgabios_rom[], vgabios_cirrus_rom[];
 extern const size_t bios_rom_len, vgabios_rom_len, vgabios_cirrus_rom_len;
 
-uint32_t get_uticks() { return (uint32_t)esp_timer_get_time(); }
+// The emulator's clock, in microseconds. esp_timer_get_time() takes a few hundred cycles (a snapshot of the system
+// timer through ROM code), and a program that polls a port in a loop asks for it at every read: 7-11% of core 1 in
+// a demo run under an EMS driver. On core 1 (the emulated PC's; mcycle is a counter per core) the time is the
+// last one asked of the timer plus the cycles since then, and the timer is asked again after 4 ms' worth of cycles.
+// The core's clock does not change speed and mcycle counts on while the core waits for an interrupt. Never earlier
+// than the time given last. t386_uticks_fast 0: the timer every time (serial "ufast 0|1").
+int t386_uticks_fast = 1;
+uint32_t t386_uticks_n, t386_uticks_sync, t386_uticks_bad;   // calls on core 1, those that asked the timer, and
+                                                              // those where the cycles disagreed with it (serial "ufast")
+#define UT_CYC_PER_US 360u
+#define UT_RESYNC (4000u * UT_CYC_PER_US)
+uint32_t get_uticks() {
+  static uint32_t sync_c, sync_us, last;
+  static int have;
+  uint32_t hart, c;
+  __asm__ volatile("csrr %0, mhartid" : "=r"(hart));
+  if (hart != 1 || !t386_uticks_fast) return (uint32_t)esp_timer_get_time();
+  ++t386_uticks_n;
+  __asm__ volatile("csrr %0, mcycle" : "=r"(c));
+  const uint32_t d = c - sync_c;
+  uint32_t us;
+  if (have && d < UT_RESYNC) {
+    us = sync_us + (uint32_t)(((uint64_t)d * (0x100000000ull / UT_CYC_PER_US + 1)) >> 32);
+  } else {
+    us = (uint32_t)esp_timer_get_time();
+    // (a check of the 360 MHz: after a short gap the cycles' count must agree with the timer to 1 in 16, else
+    // the timer every time from then on)
+    // (want under 64 ms: the 32-bit count of cycles wraps every 12 s, so after a long stop d can look short)
+    if (have && d < 4 * UT_RESYNC) {
+      const uint32_t want = us - sync_us, got = d / UT_CYC_PER_US;
+      if (want > 2000 && want < 64000 && (got - want + want / 16 > want / 8) && ++t386_uticks_bad >= 8) t386_uticks_fast = 0;
+    }
+    __asm__ volatile("csrr %0, mcycle" : "=r"(sync_c));
+    sync_us = us;
+    if (!have) last = us;
+    have = 1;
+    ++t386_uticks_sync;
+  }
+  // (the timer's answer can lie a little behind the cycles' count: never earlier than the time given last. Only a
+  // small step back counts as one: after 36 minutes without a call here, the PC paused or off, the 32-bit time is
+  // "behind" the last by its wrap, and holding it would stop the PC's clock for as long again)
+  if ((uint32_t)(last - us) < 10000) us = last;
+  last = us;
+  return us;
+}
 
 // Guest RAM, VGA memory and other large blocks: PSRAM, cache-line aligned. Never freed.
 void* bigmalloc(size_t size) {

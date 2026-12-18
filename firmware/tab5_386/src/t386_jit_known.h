@@ -31,15 +31,19 @@ uint32_t t386_jit_known_calls, t386_jit_known_passes, t386_jit_known_left;   // 
 									      // the passes, calls that did none)
 // Before the call, in the block (cheap, so that a loop the routine would leave alone costs little):
 enum { JK_PRE_COUNT /* one plane of the VGA written, and 3 or more in the pass counter in memory */,
-       JK_PRE_EDI320 /* 3 passes or more before EDI, going up by 320, passes 0 */ };
+       JK_PRE_EDI320 /* 3 passes or more before EDI, going up by 320, passes 0 */,
+       JK_PRE_EBX /* EBX, the loop's counter going up, below a number (JKnown's below) */ };
 
 typedef struct {
 	const char *name;
-	const u8 *bytes, *mask;   // (mask: 0 where the byte is anyone's)
+	const u8 *bytes, *mask;   // (mask: 0 where the byte is anyone's; none: all fixed)
 	u8 len, nins;
 	u8 pre;                   // what the block tests before the call: JK_PRE_*
 	u8 cnt_at;                // JK_PRE_COUNT: where the pass counter's address is
 	int (*run)(CPUI386 *cpu, uword at);   // the passes done, times nins
+	u16 below;                // JK_PRE_EBX
+	u16 fn_off;               // a block of the SHA-1 function below: where in it (the whole function is compared,
+				  // and the block may be one with paging: jk_sha_whole)
 } JKnown;
 
 // plain RAM to read: n bytes at a (n <= 4096)
@@ -288,22 +292,217 @@ static int jk_game2_cols4(CPUI386 *cpu, uword at)
 	return k * 25;
 }
 
+// ---- game3, SHA-1 of one 64-byte block
+// The game checks its data files' SHA-1 digests at every start: about 13 MB, and its routine for one 64-byte block
+// (EDX the bytes, EBX the five state words; Watcom's code, the rotations a CALL each) takes 7900 instructions:
+// 43 of the 99 seconds from the program's start to its menu on the Tab5 (a Pentium needed a good ten).
+// The routine has three loops, each over several blocks, with a block that every pass enters:
+//   the 16 words of the block made big-endian on the stack (W[i] at EBP - 164h + 4 i), EBX counting 0-15, EAX the
+//     bytes: one block, a loop to itself (jk_sha_swap)
+//   W[16..79] made from them, EBX = 4 t: the block that ends in the CALL of the rotation (jk_sha_expand)
+//   the 80 rounds, EBX = t, ESI = 4 t, the five working words at EBP - 24h .. - 14h: the block that tests the round's
+//     number (jk_sha_rounds)
+// Those three blocks call routines here that do the passes left BUT THE LAST, as the loops above: the routine's own
+// last pass, its flags, its way out and its epilogue stay the translator's (and what the CALLs leave below the
+// stack pointer is the last pass's, as ever). Each routine looks at the bytes of the code it stands for (the
+// block's own are the known ones for as long as it lives; the rest of the function was compared when the block
+// was made, jk_sha_whole, and is compared again here, in case it was written since) and at the memory it uses:
+// stack words aligned, their pages plain RAM that translated code would read and write straight (jk_page), else
+// it does nothing and the block does the pass.
+static const u8 jk_sha_fn[0x1e1] = {
+	0x55, 0x89, 0xe5, 0x51, 0x56, 0x57, 0x81, 0xec, 0x58, 0x01, 0x00, 0x00, 0x89, 0xd0, 0x89, 0x5d, 0xf0, 0x31, 0xdb, 0x8b,
+	0x08, 0x8b, 0x30, 0xc1, 0xf9, 0x18, 0xc1, 0xfe, 0x08, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00, 0x81, 0xe6, 0x00, 0xff, 0x00,
+	0x00, 0x09, 0xce, 0x8b, 0x08, 0xc1, 0xe1, 0x08, 0x81, 0xe1, 0x00, 0x00, 0xff, 0x00, 0x09, 0xce, 0x8b, 0x08, 0xc1, 0xe1,
+	0x18, 0x81, 0xe1, 0x00, 0x00, 0x00, 0xff, 0x43, 0x09, 0xf1, 0x83, 0xc0, 0x04, 0x89, 0x8c, 0x9d, 0x98, 0xfe, 0xff, 0xff,
+	0x83, 0xfb, 0x10, 0x72, 0xbe, 0xbb, 0x40, 0x00, 0x00, 0x00, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x8b, 0x84, 0x2b, 0x90, 0xfe,
+	0xff, 0xff, 0x8b, 0x94, 0x2b, 0x7c, 0xfe, 0xff, 0xff, 0x8b, 0xb4, 0x2b, 0x64, 0xfe, 0xff, 0xff, 0x31, 0xd0, 0x8b, 0xbc,
+	0x2b, 0x5c, 0xfe, 0xff, 0xff, 0x31, 0xf0, 0x89, 0xca, 0x31, 0xf8, 0x83, 0xc3, 0x04, 0xe8, 0x39, 0x01, 0x00, 0x00, 0x89,
+	0x84, 0x2b, 0x98, 0xfe, 0xff, 0xff, 0x81, 0xfb, 0x40, 0x01, 0x00, 0x00, 0x75, 0xc5, 0x8d, 0x7d, 0xdc, 0x8b, 0x75, 0xf0,
+	0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0x31, 0xdb, 0x31, 0xf6, 0xe9, 0xa0, 0x00, 0x00, 0x00, 0x8b, 0x4d, 0xe0, 0x8b, 0x45, 0xe4,
+	0x8b, 0x55, 0xe8, 0x31, 0xc1, 0x31, 0xd1, 0x83, 0xfb, 0x28, 0x7c, 0x15, 0x83, 0xfb, 0x3c, 0x7d, 0x10, 0x8b, 0x45, 0xe0,
+	0x0b, 0x45, 0xe4, 0x8b, 0x4d, 0xe0, 0x21, 0xd0, 0x23, 0x4d, 0xe4, 0x09, 0xc1, 0xba, 0x05, 0x00, 0x00, 0x00, 0x8b, 0x45,
+	0xdc, 0xe8, 0xc2, 0x00, 0x00, 0x00, 0x8b, 0x55, 0xec, 0x01, 0xc8, 0x8b, 0x8c, 0x2e, 0x9c, 0xfe, 0xff, 0xff, 0x01, 0xd0,
+	0x01, 0xc1, 0x83, 0xfb, 0x14, 0x7d, 0x07, 0xb8, 0x99, 0x79, 0x82, 0x5a, 0xeb, 0x1d, 0x83, 0xfb, 0x28, 0x7d, 0x07, 0xb8,
+	0xa1, 0xeb, 0xd9, 0x6e, 0xeb, 0x11, 0x83, 0xfb, 0x3c, 0x7d, 0x07, 0xb8, 0xdc, 0xbc, 0x1b, 0x8f, 0xeb, 0x05, 0xb8, 0xd6,
+	0xc1, 0x62, 0xca, 0x8d, 0x3c, 0x01, 0x8b, 0x45, 0xe8, 0x89, 0x45, 0xec, 0x8b, 0x45, 0xe4, 0xba, 0x1e, 0x00, 0x00, 0x00,
+	0x89, 0x45, 0xe8, 0x8b, 0x45, 0xe0, 0x83, 0xc6, 0x04, 0xe8, 0x6a, 0x00, 0x00, 0x00, 0x89, 0xc1, 0x89, 0x45, 0xe4, 0x8b,
+	0x45, 0xdc, 0x43, 0x89, 0x45, 0xe0, 0x89, 0x7d, 0xdc, 0x83, 0xfb, 0x50, 0x73, 0x1d, 0x83, 0xfb, 0x14, 0x0f, 0x8d, 0x57,
+	0xff, 0xff, 0xff, 0x8b, 0x45, 0xe4, 0x8b, 0x4d, 0xe8, 0x8b, 0x7d, 0xe0, 0x31, 0xc8, 0x21, 0xf8, 0x31, 0xc1, 0xe9, 0x6a,
+	0xff, 0xff, 0xff, 0x8b, 0x45, 0xf0, 0x01, 0x38, 0x8b, 0x5d, 0xf0, 0x8b, 0x45, 0xe0, 0x8b, 0x73, 0x04, 0x8b, 0x7b, 0x08,
+	0x8b, 0x53, 0x0c, 0x01, 0xc6, 0x01, 0xcf, 0x89, 0x73, 0x04, 0x8b, 0x45, 0xe8, 0x8b, 0x4b, 0x10, 0x89, 0x7b, 0x08, 0x01,
+	0xc2, 0x8b, 0x45, 0xec, 0x89, 0x53, 0x0c, 0x01, 0xc1, 0x89, 0x4b, 0x10, 0x8d, 0x65, 0xf4, 0x5f, 0x5e, 0x59, 0x5d, 0xc3,
+	0x55, 0x89, 0xe5, 0x53, 0x51, 0xb9, 0x20, 0x00, 0x00, 0x00, 0x89, 0xc3, 0x29, 0xd1, 0xd3, 0xeb, 0x88, 0xd1, 0xd3, 0xe0,
+	0x09, 0xd8, 0x8d, 0x65, 0xf8, 0x59, 0x5b, 0x5d, 0xc3, 0x90, 0x90, 0x90, 0x55, 0x89, 0xe5, 0x53, 0x51, 0xb9, 0x20, 0x00,
+	0x00, 0x00, 0x89, 0xc3, 0x29, 0xd1, 0xd3, 0xeb, 0x88, 0xd1, 0xd3, 0xe0, 0x09, 0xd8, 0x8d, 0x65, 0xf8, 0x59, 0x5b, 0x5d,
+	0xc3,
+};
+enum { JK_SHA_SWAP = 0x13, JK_SHA_EXPAND = 0x5f, JK_SHA_ROUNDS = 0x14e,   // the three blocks, from the function's start
+       JK_SHA_HOLE = 0x1c1, JK_SHA_HOLE_END = 0x1c4 };                      // (filler between two routines: anyone's)
+
+// the function's bytes from..to are the known ones (c: a block of it, at off)
+static inline bool jk_sha_same(const u8 *c, unsigned off, unsigned from, unsigned to)
+{
+	return !memcmp(c - off + from, jk_sha_fn + from, to - from);
+}
+// ... all of them, for a block of nbytes at physical address phys (the function in one page: its bytes are in a
+// row in RAM)
+static bool jk_sha_whole(const u8 *c, uword phys, unsigned off)
+{
+	if ((phys & 0xfff) < off || (phys & 0xfff) - off + sizeof(jk_sha_fn) > 0x1000) return false;
+	return jk_sha_same(c, off, 0, JK_SHA_HOLE) && jk_sha_same(c, off, JK_SHA_HOLE_END, sizeof(jk_sha_fn));
+}
+
+// A page's distance from its linear addresses in host memory, if it is plain RAM that translated code reads (or
+// writes) straight: with paging the TLB's entry, or what a load's or a store's miss there would make of the page
+// tables (jit_h_reptlb: nothing for a page that isn't mapped so, or holds translated code and is to be written: no
+// fault from here; the game's own pass reads or writes the same page next, so the tables' accessed and dirty bits
+// are the ones it would set); without paging the page map (no translated code in it for a write).
+static bool jk_page(CPUI386 *cpu, uword lin, bool write, uintptr_t *delta)
+{
+	const uintptr_t m = (uintptr_t) cpu->phys_mem;
+	if (cpu->cr0 & CR0_PG) {
+		const struct ftlb_entry *const e = &ftlb[(lin >> 12) & (FTLB_N - 1)];
+		uintptr_t h = lin + e->delta;
+		if ((write ? e->wtag : e->rtag) != lin >> 12 && !(h = jit_h_reptlb(lin, write))) return false;
+		if ((h & ~(uintptr_t) 0xfff) - m >= (uintptr_t) cpu->phys_mem_size) return false;
+		*delta = h - lin;
+		return true;
+	}
+	if (lin >= (uword) cpu->phys_mem_size) return false;
+	if (t386_pagemap[lin >> 12] & ~(write ? PM_CODE_NEXT : PM_CODE | PM_CODE_NEXT)) return false;
+	*delta = m;
+	return true;
+}
+// lo..hi - 1 (at most two pages)
+typedef struct { uword pg; uintptr_t d0, d1; } JkSpan;
+static inline bool jk_span(CPUI386 *cpu, uword lo, uword hi, bool write, JkSpan *s)
+{
+	s->pg = lo >> 12;
+	return hi > lo && jk_page(cpu, lo, write, &s->d0) && jk_page(cpu, hi - 1, write, &s->d1);
+}
+static inline u8 *jk_at(const JkSpan *s, uword lin) { return (u8 *) (lin + (lin >> 12 == s->pg ? s->d0 : s->d1)); }
+static inline u32 jk_ld(const JkSpan *s, uword lin) { return *(const u32a *) jk_at(s, lin); }
+static inline void jk_st(const JkSpan *s, uword lin, u32 v) { *(u32a *) jk_at(s, lin) = v; }
+static inline u32 jk_rol(u32 x, int n) { return x << n | x >> (32 - n); }
+
+// mov ecx,[eax] / mov esi,[eax] / sar ecx,24 / sar esi,8 / and ecx,0ffh / and esi,0ff00h / or esi,ecx /
+// mov ecx,[eax] / shl ecx,8 / and ecx,0ff0000h / or esi,ecx / mov ecx,[eax] / shl ecx,24 / and ecx,0ff000000h /
+// inc ebx / or ecx,esi / add eax,4 / mov [ebp+ebx*4-168h],ecx / cmp ebx,16 / jb
+static int jk_sha_swap(CPUI386 *cpu, uword at)
+{
+	(void) at;
+	const u32 i0 = cpu->gprx[3].r32, src = cpu->gprx[0].r32, ebp = cpu->gprx[5].r32;
+	const u32 n = 15 - i0, w = ebp - 0x164 + 4 * i0;
+	JkSpan s, d;
+	// (the words read may lie among the words written: each pass reads, then stores, in the loop's own order)
+	if (i0 > 13 || (ebp & 3) || !jk_span(cpu, src, src + 4 * n, false, &s) || !jk_span(cpu, w, w + 4 * n, true, &d)) {
+		t386_jit_known_left++;
+		return 0;
+	}
+	u32 x = 0;
+	for (u32 i = 0; i < n; i++) {
+		const uword a = src + 4 * i;
+		x = (a & 0xfff) <= 0xffc ? jk_r32(jk_at(&s, a)) :
+		    jk_at(&s, a)[0] | jk_at(&s, a + 1)[0] << 8 | jk_at(&s, a + 2)[0] << 16 | (u32) jk_at(&s, a + 3)[0] << 24;
+		jk_st(&d, w + 4 * i, x >> 24 | (x >> 8 & 0xff00) | (x << 8 & 0xff0000) | x << 24);
+	}
+	cpu->gprx[0].r32 = src + 4 * n;
+	cpu->gprx[1].r32 = x >> 24 | (x >> 8 & 0xff00) | (x << 8 & 0xff0000) | x << 24;
+	cpu->gprx[3].r32 = 15;
+	cpu->gprx[6].r32 = ((u32) ((s32) x >> 8) & 0xff00) | x >> 24 | (x << 8 & 0xff0000);
+	t386_jit_known_calls++;
+	t386_jit_known_passes += n;
+	return n * 20;
+}
+
+// mov eax,[ebx+ebp-170h] / mov edx,[ebx+ebp-184h] / mov esi,[ebx+ebp-19ch] / xor eax,edx / mov edi,[ebx+ebp-1a4h] /
+// xor eax,esi / mov edx,ecx / xor eax,edi / add ebx,4 / call rol(eax, edx) / mov [ebx+ebp-168h],eax /
+// cmp ebx,140h / jne
+static int jk_sha_expand(CPUI386 *cpu, uword at)
+{
+	const u8 *const c = (const u8 *) cpu->phys_mem + at;
+	const u32 ebx = cpu->gprx[3].r32, ebp = cpu->gprx[5].r32, t0 = ebx >> 2, wa = ebp - 0x164;
+	JkSpan s;
+	if ((ebx & 3) || t0 < 16 || t0 > 77 || cpu->gprx[1].r32 != 1 || (ebp & 3) ||
+	    !jk_sha_same(c, JK_SHA_EXPAND, JK_SHA_EXPAND, 0x9a) || !jk_sha_same(c, JK_SHA_EXPAND, 0x1c4, 0x1e1) ||
+	    !jk_span(cpu, wa + 4 * (t0 - 16), wa + 4 * 79, true, &s)) {
+		t386_jit_known_left++;
+		return 0;
+	}
+	u32 w[79];
+	for (u32 t = t0 - 16; t < t0; t++) w[t] = jk_ld(&s, wa + 4 * t);
+	for (u32 t = t0; t < 79; t++) {
+		w[t] = jk_rol(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1);
+		jk_st(&s, wa + 4 * t, w[t]);
+	}
+	cpu->gprx[0].r32 = w[78];
+	cpu->gprx[2].r32 = 1;
+	cpu->gprx[3].r32 = 4 * 79;
+	cpu->gprx[6].r32 = w[78 - 14];
+	cpu->gprx[7].r32 = w[78 - 16];
+	t386_jit_known_calls++;
+	t386_jit_known_passes += 79 - t0;
+	return (79 - t0) * 29;
+}
+
+// cmp ebx,20 / jge: round EBX of 80, the working words a..e at [ebp-24h], -20h, -1ch, -18h, -14h:
+//   a' = rol(a, 5) + f(b, c, d) + e + W[t] + K, e' = d, d' = c, c' = rol(b, 30), b' = a
+static int jk_sha_rounds(CPUI386 *cpu, uword at)
+{
+	const u8 *const c = (const u8 *) cpu->phys_mem + at;
+	const u32 t0 = cpu->gprx[3].r32, ebp = cpu->gprx[5].r32, wa = ebp - 0x164;
+	JkSpan s;
+	if (t0 > 77 || cpu->gprx[6].r32 != 4 * t0 || (ebp & 3) || !jk_sha_same(c, JK_SHA_ROUNDS, 0xae, 0x16b) ||
+	    !jk_sha_same(c, JK_SHA_ROUNDS, 0x1a4, JK_SHA_HOLE) || !jk_span(cpu, wa + 4 * t0, ebp - 0x10, true, &s)) {
+		t386_jit_known_left++;
+		return 0;
+	}
+	u32 w[79], a = jk_ld(&s, ebp - 0x24), b = jk_ld(&s, ebp - 0x20), cc = jk_ld(&s, ebp - 0x1c);
+	u32 d = jk_ld(&s, ebp - 0x18), e = jk_ld(&s, ebp - 0x14), ins = 0;
+	for (u32 t = t0; t < 79; t++) w[t] = jk_ld(&s, wa + 4 * t);
+	for (u32 t = t0; t < 79; t++) {
+		u32 f, k;
+		if (t < 20) f = d ^ (b & (cc ^ d)), k = 0x5a827999, ins += 70;
+		else if (t < 40) f = b ^ cc ^ d, k = 0x6ed9eba1, ins += 72;
+		else if (t < 60) f = (b & cc) | ((b | cc) & d), k = 0x8f1bbcdc, ins += 82;
+		else f = b ^ cc ^ d, k = 0xca62c1d6, ins += 75;
+		const u32 x = jk_rol(a, 5) + f + e + w[t] + k;
+		e = d, d = cc, cc = jk_rol(b, 30), b = a, a = x;
+	}
+	jk_st(&s, ebp - 0x24, a), jk_st(&s, ebp - 0x20, b), jk_st(&s, ebp - 0x1c, cc);
+	jk_st(&s, ebp - 0x18, d), jk_st(&s, ebp - 0x14, e);
+	cpu->gprx[0].r32 = b;
+	cpu->gprx[1].r32 = cc;
+	cpu->gprx[2].r32 = 30;
+	cpu->gprx[3].r32 = 79;
+	cpu->gprx[6].r32 = 4 * 79;
+	cpu->gprx[7].r32 = a;
+	t386_jit_known_calls++;
+	t386_jit_known_passes += 79 - t0;
+	return ins;
+}
+
 static const JKnown jk_list[] = {
 	{ "game1 column", jk_col_bytes, jk_col_mask, 51, 15, JK_PRE_COUNT, 41, jk_game1_col },
 	{ "game1 span", jk_span_bytes, jk_span_mask, 64, 16, JK_PRE_COUNT, 56, jk_game1_span },
 	{ "game2 four columns", jk_cols4_bytes, jk_cols4_mask, 115, 25, JK_PRE_EDI320, 0, jk_game2_cols4 },
+	{ "game3 SHA-1 byte order", jk_sha_fn + JK_SHA_SWAP, NULL, 66, 20, JK_PRE_EBX, 0, jk_sha_swap, 14, JK_SHA_SWAP },
+	{ "game3 SHA-1 expansion", jk_sha_fn + JK_SHA_EXPAND, NULL, 44, 10, JK_PRE_EBX, 0, jk_sha_expand, 4 * 78, JK_SHA_EXPAND },
+	{ "game3 SHA-1 rounds", jk_sha_fn + JK_SHA_ROUNDS, NULL, 9, 2, JK_PRE_EBX, 0, jk_sha_rounds, 78, JK_SHA_ROUNDS },
 };
 
-// the known loop that the n instructions (nbytes bytes at p) of a block are, or NULL
-static const JKnown *jk_find(const u8 *p, int nbytes, int n)
+// the known loop that the n instructions (nbytes bytes at p, physical address phys) of a block are, or NULL.
+// flat: a flat block without paging (the loops that need one: all but the SHA-1 function's, whose block lies in
+// one page, flat with or without paging).
+static const JKnown *jk_find(const u8 *p, uword phys, int nbytes, int n, bool flat)
 {
 	if (!jit_known) return NULL;
 	for (unsigned k = 0; k < sizeof(jk_list) / sizeof(jk_list[0]); k++) {
 		const JKnown *const kn = &jk_list[k];
-		if (kn->len != nbytes || kn->nins != n) continue;
+		if (kn->len != nbytes || kn->nins != n || (!flat && !kn->fn_off)) continue;
 		int i = 0;
-		while (i < nbytes && (!kn->mask[i] || p[i] == kn->bytes[i])) i++;
-		if (i == nbytes) return kn;
+		while (i < nbytes && ((kn->mask && !kn->mask[i]) || p[i] == kn->bytes[i])) i++;
+		if (i == nbytes && (!kn->fn_off || jk_sha_whole(p, phys, kn->fn_off))) return kn;
 	}
 	return NULL;
 }

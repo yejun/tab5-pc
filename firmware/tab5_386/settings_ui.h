@@ -24,7 +24,7 @@ static int g_net_count = 0;
 static lv_display_t* g_disp;
 static lv_obj_t *ui_wifi, *ui_addr, *ui_pcstate, *ui_list, *ui_scan_lbl, *ui_pause_lbl, *ui_reset_lbl;
 static lv_obj_t *ui_modal, *ui_modal_title, *ui_ta_ssid, *ui_ta_pass, *ui_show_btn, *ui_msg, *ui_spinner, *ui_kb;
-static lv_obj_t *ui_connect_btn, *ui_bri, *ui_vol, *ui_mouse, *ui_wifi_sw, *ui_batt, *ui_side_sw;
+static lv_obj_t *ui_connect_btn, *ui_bri, *ui_vol, *ui_mouse, *ui_wifi_sw, *ui_batt, *ui_side_sw, *ui_joy_sw;
 static lv_obj_t *ui_mach_dd, *ui_mach_start, *ui_inst_msg, *ui_dos_btn, *ui_lnx_btn, *ui_iso_btn;   // the machines
 static int64_t g_start_armed = 0;   // "Start" tapped once at this time (as Reset PC: it restarts the Tab5)
 // The dialog: a Wi-Fi network's name and password, or a new machine's name (Install DOS / Linux / ISO; for an ISO,
@@ -838,6 +838,7 @@ static void panel_close() {
   g_panel_open = false;
   if (WiFi.scanComplete() >= 0) WiFi.scanDelete();
   g_scanning = false;
+  g_joy_centre = true;   // (joystick.h: the stick's centre is how the Tab5 is held now)
   g_redraw_pc = true;
   Serial.println("settings closed");
 }
@@ -854,6 +855,8 @@ static void panel_open() {
   lv_slider_set_value(ui_mouse, (int)(g_mouse_gain * 10), LV_ANIM_OFF);
   if (g_side_on) lv_obj_add_state(ui_side_sw, LV_STATE_CHECKED);
   else lv_obj_remove_state(ui_side_sw, LV_STATE_CHECKED);
+  if (g_joy_on) lv_obj_add_state(ui_joy_sw, LV_STATE_CHECKED);
+  else lv_obj_remove_state(ui_joy_sw, LV_STATE_CHECKED);
   g_reset_armed = 0;
   ui_fill_machines();
   ui_refresh_status();
@@ -995,16 +998,27 @@ static void ui_setup() {
     g_mouse_gain = lv_slider_get_value(ui_mouse) / 10.0f;
     g_prefs.putFloat("mouse", g_mouse_gain);
   });
-  lv_obj_t* side = ui_label(dc, "Side panels", &px_font_24, C_INK);
+  lv_obj_t* side = ui_label(dc, "Panels", &px_font_24, C_INK);   // (the side panels)
   lv_obj_set_pos(side, 0, 138);
   ui_side_sw = lv_switch_create(dc);   // off: the margins black, touches there the touchpad's
   ui_switch_style(ui_side_sw);
-  lv_obj_set_pos(ui_side_sw, LW - 50 - 80, 130);
+  lv_obj_set_pos(ui_side_sw, 104, 130);
   lv_obj_add_event_cb(ui_side_sw, [](lv_event_t*) {
     g_side_on = lv_obj_has_state(ui_side_sw, LV_STATE_CHECKED);
     g_prefs.putBool("side", g_side_on);   // (drawn so when the panel closes: g_redraw_pc)
   }, LV_EVENT_VALUE_CHANGED, nullptr);
   ui_switch_label(side, ui_side_sw);
+  lv_obj_t* joy = ui_label(dc, "Joystick", &px_font_24, C_INK);   // (joystick.h: the Tab5 as the PC's joystick)
+  lv_obj_set_pos(joy, 262, 138);
+  ui_joy_sw = lv_switch_create(dc);
+  ui_switch_style(ui_joy_sw);
+  lv_obj_set_pos(ui_joy_sw, LW - 50 - 80, 130);
+  lv_obj_add_event_cb(ui_joy_sw, [](lv_event_t*) {
+    const bool on = lv_obj_has_state(ui_joy_sw, LV_STATE_CHECKED);
+    if (!joy_set(on)) lv_obj_remove_state(ui_joy_sw, LV_STATE_CHECKED);   // (no sensor)
+    g_prefs.putBool("joy", g_joy_on);
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+  ui_switch_label(joy, ui_joy_sw);
   ui_caption(scr, "Screen, sound, touchpad", LX, DY, LW);
 
   lv_obj_t* done = ui_button(scr, "Done", [](lv_event_t*) { panel_close(); }, true);

@@ -21,7 +21,8 @@ enum {
 };
 #ifdef T386_FPU_STATS
 uint32_t t386_fpu_stat[FS_N];
-#define T386_FS(i) (t386_fpu_stat[i]++)
+uint32_t t386_fpu_cwhist[16];   // FS_IN_CW's by the control word's PC and RC (bits 8-11) then
+#define T386_FS(i) (t386_fpu_stat[i]++, (i) == FS_IN_CW ? (void) t386_fpu_cwhist[(fpu->cw >> 8) & 15]++ : (void) 0)
 #else
 #define T386_FS(i) ((void) 0)
 #endif
@@ -125,6 +126,8 @@ static inline bool t386_st_f32(FPU *fpu, unsigned idx, uint32_t *f)
 	fpu->sv |= 1 << idx;
 	return true;
 }
+// (t386_jit_x87_wb) st[idx] = a single of any encoding as a double (the caller clears sv's bit, sets rawtagw's)
+void t386_fpu_put_f32(void *fpu, unsigned idx, uint32_t bits) { ((FPU *) fpu)->st[idx] = t386_f32(bits); }
 static inline void t386_st_set_f32(FPU *fpu, unsigned idx, uint32_t bits)   // (fpset's, as a single)
 {
 	fpu->sb[idx] = bits;
@@ -277,6 +280,7 @@ void t386_fpu_fdiv_f32(FPU *fpu, uint32_t bits) { t386_arith_f32(fpu, 6, bits); 
 void t386_fpu_fdivr_f32(FPU *fpu, uint32_t bits) { t386_arith_f32(fpu, 7, bits); }
 void t386_fpu_arith_f64(FPU *fpu, int g, uint32_t lo, uint32_t hi) { t386_fpu_arith(fpu, g, t386_f64(lo, hi)); }
 void t386_fpu_arith_i32(FPU *fpu, int g, uint32_t v) { t386_fpu_arith(fpu, g, t386_i2d((int32_t) v)); }
+void t386_fpu_arith_i32v(FPU *fpu, uint32_t v, int g) { t386_fpu_arith(fpu, g, t386_i2d((int32_t) v)); }
 void t386_fpu_arith_i16(FPU *fpu, int g, uint32_t v) { t386_fpu_arith(fpu, g, t386_i2d((int16_t) v)); }
 
 // D9 /0 FLD m32, DD /0 FLD m64, DB /0 FILD m32, DF /0 FILD m16
@@ -310,6 +314,40 @@ static inline void t386_fpu_ld_int(FPU *fpu, int32_t v)
 }
 void t386_fpu_ld_i32(FPU *fpu, uint32_t v) { t386_fpu_ld_int(fpu, (int32_t) v); }
 void t386_fpu_ld_i16(FPU *fpu, uint32_t v) { t386_fpu_ld_int(fpu, (int16_t) v); }
+
+// DB /5 FLD m80, DB /7 FSTP m80 (translated code: gcc spills x87 registers so; before, the interpreter's): a value
+// that is a single exactly (or a zero) kept as one, else its 80 bits as they are (fppushraw, fpvalue80). The pop
+// and the tags are the translated code's (the register is full: checked before).
+void t386_fpu_ld_f80(FPU *fpu, uint32_t m0, uint32_t m1, uint32_t hi)
+{
+#ifdef T386_HW_F32
+	const int e = (int) (hi & 0x7fff) - 16383;
+	if ((fpu->empty & 0x80) && !m0 && !(m1 & 0xff) && (((m1 >> 31) && e >= -126 && e <= 127) || (!(hi & 0x7fff) && !m1))) {
+		const uint32_t bits = (hi & 0x8000) << 16 | (m1 ? (uint32_t) (e + 127) << 23 | (m1 >> 8 & 0x7fffff) : 0);
+		fppush_slot(fpu);
+		t386_st_set_f32(fpu, fpu->top, bits);
+		return;
+	}
+#endif
+	const F80 v = { .mant0 = m0, .mant1 = m1, .high = (u16) hi };
+	fppushraw(fpu, v);
+}
+uint32_t t386_fpu_st80_hi;
+uint64_t t386_fpu_st_f80(FPU *fpu)
+{
+	const unsigned top = fpu->top & 7;
+	F80 v;
+#ifdef T386_FPU_SINGLES
+	if (fpu->sv >> top & 1) {   // a single (normal or zero): its 80 bits
+		const uint32_t b = fpu->sb[top], e = b >> 23 & 0xff;
+		t386_fpu_st80_hi = (b >> 16 & 0x8000) | (e ? e - 127 + 16383 : 0);
+		return e ? (uint64_t) (0x800000 | (b & 0x7fffff)) << 40 : 0;
+	}
+#endif
+	v = fpvalue80(fpu, 0);
+	t386_fpu_st80_hi = v.high;
+	return (uint64_t) v.mant1 << 32 | v.mant0;
+}
 
 // D9 /2 /3 FST(P) m32, DD /2 /3 FST(P) m64: ST(0) as stored (m32: rounded in the rounding mode)
 static __attribute__((noinline)) uint32_t t386_fpu_st_f32_other(FPU *fpu)
@@ -506,10 +544,25 @@ void t386_fpu_layout(struct T386FpuLayout *l)
 	l->sb = offsetof(FPU, sb);
 }
 // (the registers by their values: a single kept or st[]'s double, which st[] may not have yet)
+// a register's value as 80 bits, whichever way it is kept (a single, st[]'s double, its raw 80 bits)
+static F80 t386_fpu_value80(const FPU *f, int i)
+{
+	if (f->sv >> i & 1) return tof80(t386_f32(f->sb[i]));
+	if (f->rawtagw >> i & 1) return tof80(f->st[i]);
+	return f->rawst[i];
+}
 bool t386_fpu_same(const FPU *a, const FPU *b)
 {
-	if (a->cw != b->cw || a->sw != b->sw || a->top != b->top || a->empty != b->empty ||
-	    a->rawtagw != b->rawtagw || ((a->rawtagr ^ b->rawtagr) & ~a->rawtagw))
+	if (a->cw != b->cw || a->sw != b->sw || a->top != b->top || a->empty != b->empty)
+		return false;
+	if (a->rawtagw != b->rawtagw || a->sv != b->sv) {   // kept different ways (FLD m80 of a single: a single kept
+		for (int i = 0; i < 8; i++) {                    // here, its 80 bits in the interpreter): the values
+			const F80 x = t386_fpu_value80(a, i), y = t386_fpu_value80(b, i);
+			if (x.mant0 != y.mant0 || x.mant1 != y.mant1 || x.high != y.high) return false;
+		}
+		return true;
+	}
+	if ((a->rawtagr ^ b->rawtagr) & ~a->rawtagw)
 		return false;
 	for (int i = 0; i < 8; i++) {
 		union union64 x = { .f = a->sv >> i & 1 ? t386_single(a->sb[i]) : a->st[i] },

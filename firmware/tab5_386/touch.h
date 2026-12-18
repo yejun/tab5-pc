@@ -8,6 +8,7 @@
 // While the panel is open, touches go to it (settings_ui.h reads M5.Touch after touch_poll() has updated it).
 // The touch controller is on M5Unified's internal I2C bus, which the speaker's codec shares: g_i2c_lock.
 #pragma once
+#include "joystick.h"
 
 static constexpr int64_t TOUCH_POLL_MS = 10;
 static constexpr int64_t TAP_MS = 220;        // a touch shorter than this, that hardly moved, is a tap
@@ -22,6 +23,7 @@ static void side_touch(int x, int y, int kind, int64_t now);
 
 struct Touchpad {
   bool down = false, dragging = false, side = false;   // side: a touch the margins' buttons have (side_ui.h)
+  bool joy = false;                           // a touch that presses the joystick's buttons (joystick.h)
   int fingers = 0;                            // most fingers seen during this touch
   int x = 0, y = 0, x0 = 0, y0 = 0, travel = 0;
   int64_t t_down = 0, t_last_tap = -10000, release_at = 0;
@@ -54,6 +56,22 @@ static void touch_poll() {
     t.down = n > 0;
     t.dragging = false;
     return;
+  }
+  joy_poll();
+  if (t.joy || (g_joy_on && !t.down && n > 0)) {   // the joystick's buttons: touches on the PC's picture
+    const auto& d0 = M5.Touch.getDetail(0);
+    if (!t.joy && d0.y >= EDGE_PX && !side_owns(d0.x, d0.y)) t.down = t.joy = true;
+    if (t.joy) {
+      int b = 0;
+      for (int i = 0; i < n && g_joy_on; ++i) {
+        const auto& d = M5.Touch.getDetail(i);
+        if (!side_owns(d.x, d.y)) b |= d.x < SCR_W / 2 ? 1 : 2;
+      }
+      if (n >= 3) g_joy_centre = true, b = 0;   // three fingers: the stick's centre is here
+      joy_buttons(b);
+      if (!n) t.down = t.joy = false;
+      return;
+    }
   }
   if (n > 0) {
     const auto& d = M5.Touch.getDetail(0);

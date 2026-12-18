@@ -1,0 +1,43 @@
+REP MOVS into video memory (A0000-BFFFF, or the PCI cards' memory from E0000000) with a misaligned source or
+destination takes the bulk iomem_write_string path a page's part at a time too, not element by element (each with
+both addresses translated): an element across a page's end is copied on its own. A game's blits from a
+surface in RAM to a Cirrus card (system memory to the screen) fed the blitter this way, 7% of the Tab5's time.
+Also the bulk path's end check counts in bytes (it counted elements). t386_movsio: a switch, for measuring.
+
+--- a/i386.c
++++ b/i386.c
+@@ -2850,13 +2850,17 @@
+ 		} \
+ 	}
+ 
++int t386_movsio = 1;   /* REP MOVS into video memory misaligned in bulk too (a switch, for measuring) */
+ #define MOVS_helper2(BIT, ABIT) \
+ 	OptAddr memls, memld; \
+ 	uword cx = lreg ## ABIT(1); \
+ 	while (cx) { \
+ 		TRY(translate ## BIT(cpu, &memls, 1, curr_seg, lreg ## ABIT(6))); \
+ 		TRY(translate ## BIT(cpu, &memld, 2, SEG_ES, lreg ## ABIT(7))); \
+-		if (memls.addr1 % (BIT / 8) || memld.addr1 % (BIT / 8)) { \
++		const bool to_io = cpu->cb.iomem_write_string && dir > 0 && in_iomem(memld.addr1) && \
++			(t386_movsio || !(memls.addr1 % (BIT / 8) || memld.addr1 % (BIT / 8))) && \
++			!in_iomem(memls.addr1); \
++		if ((memls.addr1 % (BIT / 8) || memld.addr1 % (BIT / 8)) && !to_io) { \
+ 			/* slow path */ \
+ 			while (lreg ## ABIT(1)) { \
+ 				ldsistdi(BIT, ABIT) \
+@@ -2877,8 +2881,13 @@
+ 			count = counts; \
+ 		if (countd < count) \
+ 			count = countd; \
+-		if (cpu->cb.iomem_write_string && in_iomem(memld.addr1) && \
+-		    dir > 0  && in_iomem(memld.addr1 + count - 1) && \
++		if (count == 0) { /* (misaligned into video memory: an element across a page's end) */ \
++			ldsistdi(BIT, ABIT) \
++			sreg ## ABIT(1, lreg ## ABIT(1) - 1); \
++			cx = lreg ## ABIT(1); \
++			continue; \
++		} \
++		if (to_io && in_iomem(memld.addr1 + count * dir - 1) && \
+ 		    (memls.addr1 | 4095) < cpu->phys_mem_size && \
+ 		    !in_iomem(memls.addr1) && !in_iomem(memls.addr1 | 4095)) { \
+ 			if (cpu->cb.iomem_write_string( \

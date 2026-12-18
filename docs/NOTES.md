@@ -57,6 +57,10 @@ Lessons:
   tracking the stack relative to TOP at its start lets the slots live in FPU registers: loaded once, stored once,
   FXCH free. A result always goes to a fresh register, so when an instruction's check fails the registers still hold
   the state from before it, and that state is written back for the ordinary code to carry on from.
+- **Share the memory out by what was used.** The code cache and the tables of blocks and links are one piece of
+  PSRAM: the cache from its start, the tables at its end. A fixed share left one of them full with the other
+  40% empty, and each emptying has everything translated again. Now the share follows what the blocks of the
+  last fill took (code per block, links per block).
 - **Check against a reference.** The fast paths were checked instruction by instruction against tiny386's own
   interpreter, and the x87 against QEMU, on the PC. Most bugs showed up as a first differing register.
 
@@ -79,6 +83,12 @@ Lessons:
 - **Internal RAM is scarce once Wi-Fi is up** (the Wi-Fi link's buffers and network stack take ~160 KB). Large or
   long-lived buffers go to PSRAM: the code cache, guest RAM, LVGL's heap, TLS during the download, the installer
   task's stack, and (once Wi-Fi starts) any allocation of 512 bytes and more.
+- **Internal RAM is worth using while Wi-Fi is off.** It needs no second-level cache. The translator's jump cache
+  (128 KB) is there when the Tab5 starts with Wi-Fi off and moves to PSRAM when Wi-Fi is switched on; 40 KB is
+  always left for the others (USB devices, the card's DMA). The firmware's static data has to stay small for it
+  to fit: buffers used now and then are allocated, not static.
+- **Lend what stands idle.** The picture buffer's part beyond 720 x 480 is the translator's while no larger mode
+  is on; a larger mode asks for it back, and the translator gives it up between two steps of the PC.
 - **DMA from PSRAM needs whole cache lines.** Buffers the SD card's DMA reads must be cache-line aligned and written
   back from the cache first, or stale lines reach the card.
 - **Don't hand constant data to a DMA write.** FatFs passes the caller's buffer straight to the card's driver for

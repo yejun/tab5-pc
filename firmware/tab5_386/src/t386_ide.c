@@ -119,6 +119,9 @@ static DRESULT t386_ff_write(BYTE pdrv, const BYTE* buff, uint32_t sector, unsig
     xSemaphoreTake(t386_card_lock, portMAX_DELAY);
     esp_err_t e = ESP_OK;
     if (!((uintptr_t)buff & 127) || !t386_ff_bounce) {
+        // (as below, for a buffer of whole cache lines in PSRAM: the call logs an error for any other)
+        if (!((uintptr_t)buff & 127) && esp_ptr_external_ram(buff))
+            esp_cache_msync((void*)buff, count * 512, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
         e = sdmmc_write_sectors(t386_ff_card, buff, sector, count);
     } else {
         for (unsigned done = 0; done < count && e == ESP_OK;) {

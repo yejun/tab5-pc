@@ -39,6 +39,11 @@ typedef u32 __attribute__((may_alias)) u32a;
 // must be checked (the page holds translated code); NULL without the translator.
 u8 *t386_pagemap;
 void t386_code_write(uword addr, int len);
+// A bit per page of RAM: a write entry of the TLB may map it (set where one is made, cleared where the page's are
+// taken away: jit_mark_code_page, which then knows a page that has none without looking through the TLB). NULL: any
+// page may have one.
+u8 *t386_wmay;
+static inline void ftlb_wmay_set(uword p) { if (t386_wmay) t386_wmay[p >> 3] |= 1 << (p & 7); }
 
 // ---- the TLB: linear page -> host address of RAM, filled from tiny386's page translation
 // Hardware interrupts taken and INT instructions run, by vector (serial "cpu"); and with T386_INT_STATS
@@ -94,10 +99,14 @@ struct ftlb_dir {
 	uintptr_t add;     // at host address linear + add
 	uword pad[3];      // (32 bytes)
 };
-static struct { struct ftlb_dir dir[FTLB_DIRS]; struct ftlb_entry e[FTLB_N]; } ftlb_tabs[2];
+// ... and before those, its second chances (below).
+#define FTLB_SEC 16
+static struct { struct ftlb_entry sec[FTLB_SEC]; struct ftlb_dir dir[FTLB_DIRS]; struct ftlb_entry e[FTLB_N]; } ftlb_tabs[2];
 #define ftlb_both(k) (ftlb_tabs[k].e)
 // (from a TLB's address, where translated code has it)
 #define FTLB_DIR_OFF(i, f) ((int) offsetof(struct ftlb_dir, f) - (FTLB_DIRS - (i)) * (int) sizeof(struct ftlb_dir))
+#define FTLB_SEC_OFF(f) ((int) offsetof(struct ftlb_entry, f) - FTLB_DIRS * (int) sizeof(struct ftlb_dir) - \
+			 FTLB_SEC * (int) sizeof(struct ftlb_entry))   // (of the first one)
 static struct ftlb_entry *ftlb = ftlb_tabs[0].e;   // the one in use (translated code loads it: jit_translate)
 static uword ftlb_cr0 = -1, ftlb_cr3;            // what the entries were made under (CR0: FTLB_CR0 bits)
 // Without paging the entries are linear = physical, in real and protected mode alike (DOS extenders switch
@@ -113,6 +122,86 @@ static void (*ftlb_on_flush)(void);   // the translator's, for what it keeps by 
 static inline struct ftlb_entry *ftlb_for(CPUI386 *cpu)
 {
 	return ftlb_both((cpu->cr0 & CR0_PG) && cpu->cpl == 3);
+}
+
+// Second chances (serial "jit vic 0|1"): a TLB has one entry a slot, the slot a page number's low
+// bits, so two pages in use at once whose numbers end alike take the slot from each other at every turn, each time
+// through ftlb_miss and a walk of the page tables (tiny386's TLB is indexed the same way: no help), ~1.4 us on the
+// Tab5. Linux places a program's stack, heap and mappings anew at each start: one gzip run in 30 drew such a pair,
+// 2.7 million misses and 18 s for 14 (another layout: 16 million, 38 s). The entry a miss pushes out of its slot
+// goes to a second, small table (sec, FTLB_SEC a TLB, the slot from the page number's higher bits too:
+// ftlb_sec_of), where it is as good as in its slot:
+// - translated code looks there when the first lookup finds nothing (jit_emit_sec, before any C) and makes its
+//   access through the entry, which stays where it is: the two pages are both served, the one in its slot at once,
+//   the other ~25 instructions later;
+// - in C (ftlb_miss, the translator's helpers), the entry goes back to its slot and the slot's comes here
+//   (ftlb_vic_take); translated code comes that way too once it has used an entry as often as it was granted (its
+//   ctag counts down), so that a page whose rival is no longer used gets its slot back: FTLB_SEC_HITS times for an
+//   entry a walk pushed out, four times as many as the entry it changes places with had for one that comes here
+//   that way (two pages that keep changing places: up to FTLB_SEC_HITS_MAX; a use here costs translated code ~80
+//   cycles on the Tab5, changing places ~300, a walk ~500).
+// What takes entries from the slots takes them from here: a flush empties it (ftlb_flush: nothing kept, a walk each
+// for the few), INVLPG its page's (t386_invlpg), a page that gets translated code its write entries
+// (ftlb_vic_code_page). The frame buffer's pages come here without their write entries (armed pages are disarmed
+// by their slots: ftlb_lfb_disarm), pages with translated code likewise (no wtag: their writes go the usual way).
+// jit vic 0: nothing comes here any more (empty from the next flush on).
+#define FTLB_SEC_HITS 4
+#define FTLB_SEC_HITS_MAX 1024
+static u16 ftlb_sec_grant[2][FTLB_SEC];   // what the entry there was granted
+int t386_ftlb_vic = 1;
+static u32 ftlb_stat_vic;   // entries taken back to their slots (serial "jit watch")
+extern uint32_t t386_lfb_size;   // (t386_vga_fw.h)
+extern uint8_t *t386_lfb_ram;
+
+static inline unsigned ftlb_sec_of(uword pg)
+{
+	return (pg ^ (pg >> 10)) & (FTLB_SEC - 1);
+}
+
+static void ftlb_vic_clear(void)
+{
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; i < FTLB_SEC; i++)
+			ftlb_tabs[k].sec[i].rtag = ftlb_tabs[k].sec[i].wtag = ftlb_tabs[k].sec[i].ctag = -1;
+}
+
+// e, a slot of the TLB in use, is about to get another page's entry: its own to the second table
+static inline void ftlb_vic_put(const struct ftlb_entry *e, unsigned grant)
+{
+	if (e->rtag == (uword) -1 || !t386_ftlb_vic) return;
+	const int k = ftlb != ftlb_tabs[0].e, i = ftlb_sec_of(e->rtag);
+	struct ftlb_entry *v = &ftlb_tabs[k].sec[i];
+	*v = *e;
+	if ((uword) ((v->rtag << 12) + v->delta - (uintptr_t) t386_lfb_ram) < t386_lfb_size) v->wtag = -1;
+	v->ctag = ftlb_sec_grant[k][i] = grant;   // (uses until it is looked at in C again)
+}
+
+// Page pg's entry from the second table into its slot e (of the TLB in use; e holds another page's or none), which
+// goes to the table in its turn: true if it was there. The entry is as it was when it left: for reads, and for
+// writes if its wtag says so.
+static inline bool ftlb_vic_take(struct ftlb_entry *e, uword pg)
+{
+	const int k = ftlb != ftlb_tabs[0].e, i = ftlb_sec_of(pg);
+	struct ftlb_entry *v = &ftlb_tabs[k].sec[i];
+	if (v->rtag != pg || !t386_ftlb_vic) return false;
+	const struct ftlb_entry in = *v;
+	const unsigned grant = ftlb_sec_grant[k][i] * 4;
+	v->rtag = v->wtag = -1;
+	ftlb_vic_put(e, grant < FTLB_SEC_HITS_MAX ? grant : FTLB_SEC_HITS_MAX);
+	*e = in;
+	e->ctag = -1;
+	ftlb_stat_vic++;
+	return true;
+}
+
+// The page at host just got translated code (jit_mark_code_page): no write entries for it here either
+static void ftlb_vic_code_page(uintptr_t host)
+{
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; i < FTLB_SEC; i++) {
+			struct ftlb_entry *v = &ftlb_tabs[k].sec[i];
+			if (v->wtag != (uword) -1 && (uintptr_t) (v->wtag << 12) + v->delta == host) v->wtag = -1;
+		}
 }
 
 // ---- direct regions (struct ftlb_dir)
@@ -146,13 +235,30 @@ struct ftlb_run {
 static struct { uword pg, n, dpg; u32 at; } ftlb_dir_banned[4];
 static unsigned ftlb_dir_nban;
 static void (*ftlb_dir_rewatch)(void);   // the translator's: the regions changed, so the page tables to watch
+static void (*ftlb_dir_unwatch)(uword p);   // ... one page left the kept entries' set (stays watched if a region's too)
 // Page tables the TLB's kept entries go through (ftlb_keep, serial "jit keep 2"): watched as the regions' are
 // (writes to them come to ftlb_dir_pt_written), so that at a flush the entries under a page directory entry that
 // still holds the same value, whose page table nobody wrote since the last flush, stay without a walk.
 #define KEEP_PT 24
 static u32 t386_tlb_moved;   // t386_tlb_forget's (the BARs), not the guest's TLB flushes
-static struct { uword pg; u8 dirty, watched; } keep_pt[KEEP_PT];
+// needed: an entry kept at the last flush went through it. A page of the set that is not, written KEEP_STALE times
+// since it last was (unw), leaves the set (ftlb_dir_pt_written; t386_ftlb_keep 3): nothing is gained from watching
+// it, and it may not be a page table any more. Linux frees a process's page tables when it ends and hands the pages
+// out again; the set kept them, so a program whose data came to lie in one had every write there take the watched
+// pages' slow path (gzip 65 s for 16, 17 million writes to one page; a hundred process starts 8 s for 3.8).
+// Not at the first write: a page table that is one, written once or twice while no entry goes through it (a DPMI host's
+// under a 3D game, ten times a benchmark run), comes back at the next flush, and watching it again takes the write part of
+// the direct region it lies in until the next search (ftlb_dir_code_page): that game's benchmark run 133-138 s for 134-136.
+#define KEEP_STALE 32
+// di: the entries written since the last flush (nd of them; KEEP_DI_ALL: more than fit, the whole table). An EMS
+// driver maps a page or two at a call, 4 to 16 entries of the table for the first megabytes, and reloads CR3: the
+// TLB's entries through the others stay without a walk (t386_keep_pte 0: not, as before; serial "jit kpte 0|1").
+#define KEEP_DI 16
+#define KEEP_DI_ALL 255
+int t386_keep_pte = 1;
+static struct { uword pg; u8 dirty, watched, needed, unw, nd; u16 di[KEEP_DI]; } keep_pt[KEEP_PT];
 static int keep_npt;
+static u32 ftlb_keep_forgot;      // pages that left the set this way (serial "jit watch")
 static struct ftlb_run ftlb_dirs[2][FTLB_DIRS];
 static u32 ftlb_dir_reads;        // times a region's pages were read again
 static u32 ftlb_dir_wait;         // instructions until the next search: more after one that found nothing new
@@ -289,14 +395,31 @@ static bool ftlb_dir_pdes_same(CPUI386 *cpu, const struct ftlb_run *u)
 
 // A write to physical page p, a page table of some region (the translator's t386_code_write): read again at the
 // next flush
-static void ftlb_dir_pt_written(uword p)
+extern int t386_ftlb_keep;
+static void ftlb_dir_pt_written(uword p, unsigned lo, unsigned hi)   // (its entries lo..hi)
 {
+	int stale = -1;
 	for (int i = 0; i < keep_npt; i++)
-		if (keep_pt[i].pg == p) keep_pt[i].dirty = 1;
+		if (keep_pt[i].pg == p) {
+			keep_pt[i].dirty = 1;
+			for (unsigned x = lo; x <= hi && keep_pt[i].nd != KEEP_DI_ALL; x++) {
+				int q = 0;
+				while (q < keep_pt[i].nd && keep_pt[i].di[q] != x) q++;
+				if (q < keep_pt[i].nd) continue;
+				if (q == KEEP_DI || hi - lo >= KEEP_DI) keep_pt[i].nd = KEEP_DI_ALL;
+				else keep_pt[i].di[keep_pt[i].nd++] = x;
+			}
+			if (!keep_pt[i].needed && ++keep_pt[i].unw >= KEEP_STALE) stale = i;
+		}
 	for (int k = 0; k < 2 * FTLB_DIRS; k++) {
 		struct ftlb_run *const u = &ftlb_dirs[k / FTLB_DIRS][k % FTLB_DIRS];
 		for (int c = 0; u->n && c < u->npde; c++)
 			if (u->pde[c] >> 12 == p) u->dirty = 1;
+	}
+	if (stale >= 0 && t386_ftlb_keep >= 3) {
+		keep_pt[stale] = keep_pt[--keep_npt];
+		ftlb_keep_forgot++;
+		if (ftlb_dir_unwatch) ftlb_dir_unwatch(p);
 	}
 }
 
@@ -405,8 +528,9 @@ static void ftlb_dir_code_page(CPUI386 *cpu, uword p)
 		}
 }
 
-// Entries kept over a flush (serial "jit keep 0|1|2"; 2: without the walks where the page tables
-// are watched, keep_pt): with paging on before and after, under the same
+// Entries kept over a flush (serial "jit keep 0|1|2|3"; 2: without the walks where the page tables
+// are watched, keep_pt; 3: and a watched page no kept entry goes through leaves the set once it has been written
+// KEEP_STALE times): with paging on before and after, under the same
 // CR0, each entry's page directory and page table entries are read again (the CR3 now in force), and it stays if a
 // walk of them now would give what it holds: the same physical page, present and accessed at both levels (dirty too
 // for writes), its level allowed to read (and write) it, so that the walk would set no bit and fault nowhere. The
@@ -414,9 +538,8 @@ static void ftlb_dir_code_page(CPUI386 *cpu, uword p)
 // times a second while it runs (MOV CR3 with the same value, after writing a page directory entry or two): each of
 // the few hundred entries in use then came back through ftlb_miss, ~1000 cycles each, a fifth of the time spent
 // scrolling text.
-int t386_ftlb_keep = 2;
-extern uint32_t t386_lfb_base, t386_lfb_size;   // (t386_vga_fw.h)
-extern uint8_t *t386_lfb_ram;
+int t386_ftlb_keep = 3;
+extern uint32_t t386_lfb_base;   // (t386_vga_fw.h)
 static u32 ftlb_kept, ftlb_dropped;   // entries (serial "jit")
 
 static bool ftlb_keep_ok(CPUI386 *cpu, int k, uword pg, struct ftlb_entry *e, bool *w)
@@ -450,7 +573,19 @@ static bool ftlb_keep_ok(CPUI386 *cpu, int k, uword pg, struct ftlb_entry *e, bo
 static struct { uword pdi, pde; } keep_pd[KEEP_PDS];
 static int keep_npd;
 static bool keep_valid;
+// The directory entries of keep_pd, a bit each, and whether the TLB has an entry through another one (made since
+// the flush, ftlb_miss, or more of them at the flush than keep_pd holds): only without such an entry can a flush
+// do with the written table entries' slots alone (ftlb_keep_quick)
+static u32 keep_pdbits[32];
+static bool keep_newpd;
+static u32 ftlb_keep_quicks;   // flushes done that way (serial "jit")
 static u32 ftlb_kept_fast;   // entries kept without a walk (serial "jit")
+
+// The page directory lies in the PC's memory (a program can load CR3 with anything)
+static inline bool keep_pd_in_ram(CPUI386 *cpu)
+{
+	return (cpu->cr3 & ~0xfff) <= (uword) cpu->phys_mem_size - 4096;
+}
 
 static int keep_pt_find(uword pg)
 {
@@ -468,10 +603,13 @@ static void keep_note(CPUI386 *cpu, const u32 *used)
 	keep_npd = 0;
 	bool added = false;
 	const uword pd = cpu->cr3 & ~0xfff;
+	memset(keep_pdbits, 0, sizeof(keep_pdbits));
+	keep_newpd = false;
 	for (int w = 0; w < 32; w++)
 		for (u32 b = used[w]; b; b &= b - 1) {
 			const uword pdi = w * 32 + __builtin_ctz(b);
-			if (keep_npd == KEEP_PDS) break;
+			if (keep_npd == KEEP_PDS) { keep_newpd = true; break; }
+			keep_pdbits[w] |= b & -b;
 			const uword pde = pload32(cpu, pd + pdi * 4);
 			keep_pd[keep_npd].pdi = pdi;
 			keep_pd[keep_npd++].pde = pde;
@@ -490,23 +628,76 @@ static void keep_note(CPUI386 *cpu, const u32 *used)
 			}
 			keep_pt[j].pg = pt;
 			keep_pt[j].watched = 0;
+			keep_pt[j].needed = 1;
+			keep_pt[j].unw = 0;
+			keep_pt[j].nd = 0;
 			added = true;
 		}
-	for (int i = 0; i < keep_npt; i++) keep_pt[i].dirty = 0;
+	for (int i = 0; i < keep_npt; i++) {
+		keep_pt[i].dirty = keep_pt[i].needed = keep_pt[i].nd = 0;
+		for (int q = 0; q < keep_npd && !keep_pt[i].needed; q++) keep_pt[i].needed = keep_pd[q].pde >> 12 == keep_pt[i].pg;
+		if (keep_pt[i].needed) keep_pt[i].unw = 0;
+	}
 	if (added && ftlb_dir_rewatch) ftlb_dir_rewatch();   // (sets watched for those it could take)
 	keep_valid = true;
 }
 
+// A flush with every directory entry the TLB's entries go through as it was, its table watched, and of each table
+// nothing or a few entries written: only the slots those entries' pages have are looked at (an entry there is
+// walked, as ftlb_keep does it). The other 2000 slots are not read: at an EMS driver's 900 flushes a second their
+// scan alone was 9% of core 1.
+static bool ftlb_keep_quick(CPUI386 *cpu)
+{
+	if (!t386_keep_pte || !keep_valid || keep_newpd || t386_ftlb_keep < 2 || !keep_pd_in_ram(cpu)) return false;
+	const uword pd = cpu->cr3 & ~0xfff;
+	int js[KEEP_PDS];
+	for (int i = 0; i < keep_npd; i++) {
+		const int j = js[i] = keep_pt_find(keep_pd[i].pde >> 12);
+		if (j < 0 || !keep_pt[j].watched || keep_pt[j].nd == KEEP_DI_ALL ||
+		    pload32(cpu, pd + keep_pd[i].pdi * 4) != keep_pd[i].pde)
+			return false;
+	}
+	for (int i = 0; i < keep_npd; i++)
+		for (int x = 0; x < keep_pt[js[i]].nd; x++) {
+			const uword pg = keep_pd[i].pdi << 10 | keep_pt[js[i]].di[x];
+			for (int k = 0; k < 2; k++) {
+				struct ftlb_entry *e = &ftlb_both(k)[pg & (FTLB_N - 1)];
+				bool w = false;
+				if (e->rtag != pg) continue;
+				if (!ftlb_keep_ok(cpu, k, pg, e, &w)) {
+					e->rtag = e->wtag = e->ctag = -1;
+					ftlb_dropped++;
+					continue;
+				}
+				ftlb_kept++;
+				if (!w) {
+					if (e->wtag == pg) e->wtag = -1;
+					if (e->ctag == pg) e->ctag = -1;
+				}
+			}
+		}
+	for (int i = 0; i < keep_npt; i++) keep_pt[i].dirty = keep_pt[i].nd = 0;
+	ftlb_keep_quicks++;
+	return true;
+}
+
 static void ftlb_keep(CPUI386 *cpu)
 {
+	if (ftlb_keep_quick(cpu)) return;
 	u32 clean[32] = { 0 }, used[32] = { 0 };   // directory entries (a bit each): their entries stay; in use
-	if (keep_valid && t386_ftlb_keep >= 2) {
+	struct { uword pdi; int j; } part[4];      // ... those whose table had a few entries written (keep_pt[j].di)
+	int npart = 0;
+	if (keep_valid && t386_ftlb_keep >= 2 && keep_pd_in_ram(cpu)) {
 		const uword pd = cpu->cr3 & ~0xfff;
 		for (int i = 0; i < keep_npd; i++) {
 			const int j = keep_pt_find(keep_pd[i].pde >> 12);
-			if (j >= 0 && keep_pt[j].watched && !keep_pt[j].dirty &&
-			    pload32(cpu, pd + keep_pd[i].pdi * 4) == keep_pd[i].pde)
+			if (j < 0 || !keep_pt[j].watched || pload32(cpu, pd + keep_pd[i].pdi * 4) != keep_pd[i].pde) continue;
+			if (!keep_pt[j].dirty) {
 				clean[keep_pd[i].pdi >> 5] |= 1u << (keep_pd[i].pdi & 31);
+			} else if (t386_keep_pte && keep_pt[j].nd != KEEP_DI_ALL && npart < 4) {
+				part[npart].pdi = keep_pd[i].pdi;
+				part[npart++].j = j;
+			}
 		}
 	}
 	for (int k = 0; k < 2; k++)
@@ -523,6 +714,19 @@ static void ftlb_keep(CPUI386 *cpu)
 				ftlb_kept_fast++;
 				continue;
 			}
+			if (npart) {   // ... or its own table entry not among the few written
+				int q = 0, x = 0;
+				while (q < npart && part[q].pdi != pdi) q++;
+				if (q < npart) {
+					const int j = part[q].j, n = keep_pt[j].nd;
+					while (x < n && keep_pt[j].di[x] != (pg & 1023)) x++;
+					if (x == n) {
+						ftlb_kept_fast++;
+						used[pdi >> 5] |= 1u << (pdi & 31);
+						continue;
+					}
+				}
+			}
 			if (!ftlb_keep_ok(cpu, k, pg, e, &w)) {
 				e->rtag = e->wtag = e->ctag = -1;
 				ftlb_dropped++;
@@ -538,7 +742,8 @@ static void ftlb_keep(CPUI386 *cpu)
 			if (e->ctag != pg) e->ctag = -1;
 		}
 	for (int w = 0; w < 32; w++) used[w] |= clean[w];
-	if (t386_ftlb_keep >= 2) keep_note(cpu, used);
+	if (t386_ftlb_keep >= 2 && keep_pd_in_ram(cpu)) keep_note(cpu, used);
+	else keep_valid = false;
 }
 
 static void ftlb_flush(CPUI386 *cpu)
@@ -549,6 +754,7 @@ static void ftlb_flush(CPUI386 *cpu)
 		moved = t386_tlb_moved;
 		keep_valid = false;
 	}
+	ftlb_vic_clear();
 	if (t386_ftlb_keep && (cpu->cr0 & CR0_PG) && (ftlb_cr0 & CR0_PG) && (cpu->cr0 & FTLB_CR0) == ftlb_cr0) {
 		ftlb_keep(cpu);
 	} else {
@@ -595,6 +801,8 @@ static void t386_invlpg(CPUI386 *cpu, uint32_t laddr)
 		if (e->rtag == pg) e->rtag = -1;
 		if (e->wtag == pg) e->wtag = -1;
 		if (e->ctag == pg) e->ctag = -1;
+		struct ftlb_entry *v = &ftlb_tabs[k].sec[ftlb_sec_of(pg)];
+		if (v->rtag == pg) v->rtag = v->wtag = -1;
 	}
 	t386_tlb_page_gen++;
 	for (int k = 0; k < 2 * FTLB_DIRS; k++)   // a page of a direct region: its pages are read again
@@ -684,13 +892,21 @@ static inline void ftlb_lfb_poll(void)
 // The host address of a size-byte access at linear address lin, filling the TLB; NULL if tiny386 must do the
 // access: it is not to RAM (VGA memory and other MMIO; the linear frame buffer is, above), crosses a page, faults
 // (tiny386 raises the fault when it redoes the instruction), or is a write to the VGA BIOS.
+static u32 ftlb_stat_miss[3];   // ftlb_miss: all, writes to a page with translated code, slots that held another page (serial "jit watch")
 static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 {
 	if ((lin & 0xfff) > 0x1000 - size)
 		return NULL;
 	uword pg = lin >> 12;
 	struct ftlb_entry *e = &ftlb[pg & (FTLB_N - 1)];
+	ftlb_stat_miss[0]++;
+	if (e->rtag != pg) {
+		if (e->rtag != (uword) -1) ftlb_stat_miss[2]++;
+		if (ftlb_vic_take(e, pg) && (!write || e->wtag == pg))   // (pushed out of this slot before: back as it was)
+			return (u8 *) (uintptr_t) (lin + e->delta);
+	}
 	if (write && e->ctag == pg && e->rtag == pg) {   // a page with translated code, written before
+		ftlb_stat_miss[1]++;
 		u8 *host = (u8 *) (uintptr_t) (lin + e->delta);
 		if ((uword) (host - t386_lfb_ram) < t386_lfb_size) {   // (the linear frame buffer)
 			if (t386_lfb_wblock)   // (its writes are the Cirrus blitter's data now: t386_cirrus.h)
@@ -703,8 +919,10 @@ static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 			return NULL;
 		if (t386_pagemap[paddr >> 12] & 3)
 			t386_code_write(paddr, size);
-		else   // (its code has gone)
+		else {   // (its code has gone)
 			e->wtag = pg, e->ctag = -1;
+			ftlb_wmay_set(paddr >> 12);
+		}
 		return host;
 	}
 	uword paddr;
@@ -717,10 +935,12 @@ static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 	}
 	if (paddr - t386_lfb_base < t386_lfb_size) {
 		uintptr_t delta = (uintptr_t) t386_lfb_ram + (paddr - t386_lfb_base) - (pg << 12);
+		if (e->rtag != pg) ftlb_vic_put(e, FTLB_SEC_HITS);
 		if (e->delta != delta || e->rtag != pg)
 			e->wtag = e->ctag = -1;
 		e->delta = delta;
 		e->rtag = pg;
+		if (!(keep_pdbits[pg >> 15] >> ((pg >> 10) & 31) & 1)) keep_newpd = true;
 		if (write) {
 			if (t386_lfb_wblock)
 				return NULL;
@@ -731,10 +951,12 @@ static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 	if (in_iomem(paddr) || paddr >= (uword) cpu->phys_mem_size)
 		return NULL;
 	uintptr_t delta = (uintptr_t) cpu->phys_mem + paddr - (pg << 12);
+	if (e->rtag != pg) ftlb_vic_put(e, FTLB_SEC_HITS);
 	if (e->delta != delta || e->rtag != pg)
 		e->wtag = e->ctag = -1;
 	e->delta = delta;
 	e->rtag = pg;
+	if (!(keep_pdbits[pg >> 15] >> ((pg >> 10) & 31) & 1)) keep_newpd = true;
 	if (write && FTLB_ROM_PAGE(paddr))   // (no write entry for the VGA BIOS: tiny386 drops the writes, i386.c's rom_wp)
 		return NULL;
 	if (write && t386_pagemap && (t386_pagemap[paddr >> 12] & 3)) {
@@ -744,6 +966,7 @@ static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 		t386_code_write(paddr + (lin & 0xfff), size);
 	} else if (write) {
 		e->wtag = pg;
+		ftlb_wmay_set(paddr >> 12);
 	}
 	return (u8 *) (uintptr_t) (lin + delta);
 }
